@@ -1,4 +1,4 @@
-const express = require('express');
+UUconst express = require('express');
 const cors = require('cors');
 const { JSDOM } = require('jsdom');
 const fs = require('fs');
@@ -119,7 +119,7 @@ app.all('/api/rakuten/playlist.m3u', async (req, res) => {
             m3uContent += '#KODIPROP:inputstream.adaptive.license_type=com.widevine.alpha\r\n';
             m3uContent += `#KODIPROP:inputstream.adaptive.license_key=${licenseUrl}\r\n`;
         }
-        //m3uContent += '#EXTINF:1,Rakuten DRM\r\n';
+        m3uContent += '#EXTINF:1,Rakuten DRM\r\n';
         m3uContent += `${resolvedStreamUrl}\r\n`;
 
         console.log(`${logPrefix} Berhasil melayani playlist Rakuten (hasLicense=${Boolean(licenseUrl)})`);
