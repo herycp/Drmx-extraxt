@@ -8,14 +8,18 @@ const crypto = require('node:crypto');
 const app = express();
 const PORT = process.env.PORT || 8000;
 
-// 🌐 Konfigurasi Target Domain
+// Konfigurasi Target Domain Embed
 const TARGET_HOST = 'https://pelzunoq.xyz';
 const FIXED_TOKEN = 'b8e7277e57d09b21cc66ab3e2977';
 const USER_AGENT = 'Mozilla/5.0 (Windows NT 10.0; Win64; x64) AppleWebKit/537.36 (KHTML, like Gecko) Chrome/126.0.0.0 Safari/537.36';
 
+// Konfigurasi Rakuten Channel Proxy
+const RAKUTEN_REFERER = 'https://channel.rakuten.co.jp/';
+const EZDRM_PROXY_PREFIX = 'https://widevine-dash.ezdrm.com/proxy?pX=97B7F0&token=';
+
 app.use(cors());
 
-// 🛠️ Helper: Mengubah URL relatif di dalam file M3U8 menjadi URL absolut
+// Helper: Mengubah URL relatif di dalam file M3U8 menjadi URL absolut
 function convertM3u8ToAbsolute(m3u8Text, baseUrlStr) {
     const baseUrl = new URL(baseUrlStr);
     return m3u8Text.split('\n').map(line => {
@@ -29,7 +33,18 @@ function convertM3u8ToAbsolute(m3u8Text, baseUrlStr) {
     }).join('\n');
 }
 
-// 🏥 Health Check Endpoint (Dipakai Koyeb Health Check / Ping UptimeRobot)
+// Helper: Validasi URL http/https agar aman dari SSRF/skema berbahaya
+function isValidHttpUrl(rawUrl) {
+    if (!rawUrl || typeof rawUrl !== 'string') return false;
+    try {
+        const parsed = new URL(rawUrl);
+        return parsed.protocol === 'http:' || parsed.protocol === 'https:';
+    } catch (_) {
+        return false;
+    }
+}
+
+// Health Check Endpoint (Dipakai Koyeb Health Check / Ping UptimeRobot)
 app.get('/health', (req, res) => {
     res.status(200).json({
         status: 'ok',
@@ -39,21 +54,101 @@ app.get('/health', (req, res) => {
     });
 });
 
+// Proxy Playlist Rakuten (GET & HEAD)
+app.all('/api/rakuten/playlist.m3u', async (req, res) => {
+    if (req.method !== 'GET' && req.method !== 'HEAD') {
+        return res.status(405).json({ status: false, message: 'Method not allowed' });
+    }
+
+    const requestId = Math.random().toString(36).substring(2, 8).toUpperCase();
+    const logPrefix = `[RAKUTEN-${requestId}]`;
+
+    const streamUrl = typeof req.query.stream === 'string' ? req.query.stream.trim() : '';
+    const rawLicense = typeof req.query.license === 'string' ? req.query.license.trim() : '';
+    const widevineToken = typeof req.query.token === 'string' ? req.query.token.trim() : '';
+
+    if (!isValidHttpUrl(streamUrl)) {
+        console.warn(`${logPrefix} URL stream tidak valid: ${streamUrl}`);
+        return res.status(400).json({
+            status: false,
+            message: 'Parameter ?stream= wajib berupa URL http/https yang valid'
+        });
+    }
+
+    let licenseUrl = '';
+    if (isValidHttpUrl(rawLicense)) {
+        licenseUrl = rawLicense;
+    } else if (widevineToken) {
+        licenseUrl = `${EZDRM_PROXY_PREFIX}${encodeURIComponent(widevineToken)}`;
+    }
+
+    res.setHeader('Content-Type', 'application/vnd.apple.mpegurl; charset=utf-8');
+    res.setHeader('Content-Disposition', 'inline; filename="rakuten.m3u"');
+    res.setHeader('Access-Control-Allow-Origin', '*');
+    res.setHeader('Cache-Control', 'no-cache, no-store, must-revalidate');
+
+    if (req.method === 'HEAD') {
+        return res.status(200).end();
+    }
+
+    try {
+        // Jika stream berupa M3U8/HLS, coba normalisasi URL relatif menjadi absolut
+        let resolvedStreamUrl = streamUrl;
+        if (streamUrl.toLowerCase().includes('.m3u8')) {
+            const upstreamRes = await globalThis.fetch(streamUrl, {
+                headers: {
+                    'User-Agent': USER_AGENT,
+                    'Referer': RAKUTEN_REFERER,
+                    'Origin': 'https://channel.rakuten.co.jp',
+                    'Accept': '*/*'
+                }
+            });
+
+            if (upstreamRes.ok) {
+                const bodyText = await upstreamRes.text();
+                if (bodyText.trim().startsWith('#EXTM3U')) {
+                    const absPlaylist = convertM3u8ToAbsolute(bodyText, upstreamRes.url || streamUrl);
+                    const encodedData = Buffer.from(absPlaylist, 'utf8').toString('base64');
+                    resolvedStreamUrl = `data:application/vnd.apple.mpegurl;base64,${encodedData}`;
+                }
+            }
+        }
+
+        let m3uContent = '#EXTM3U\r\n';
+        if (licenseUrl) {
+            m3uContent += '#KODIPROP:inputstream.adaptive.license_type=com.widevine.alpha\r\n';
+            m3uContent += `#KODIPROP:inputstream.adaptive.license_key=${licenseUrl}\r\n`;
+        }
+        m3uContent += '#EXTINF:0,Rakuten DRM\r\n';
+        m3uContent += `${resolvedStreamUrl}\r\n`;
+
+        console.log(`${logPrefix} Berhasil melayani playlist Rakuten (hasLicense=${Boolean(licenseUrl)})`);
+        return res.status(200).send(m3uContent);
+    } catch (error) {
+        console.error(`${logPrefix} Gagal memproses playlist Rakuten: ${error.message}`);
+        return res.status(502).json({
+            status: false,
+            message: 'Gagal memproses playlist Rakuten',
+            error: error.message
+        });
+    }
+});
+
 app.get('/api/playlist', async (req, res) => {
     const { id: shortCode } = req.query;
-    
+
     const requestId = Math.random().toString(36).substring(2, 8).toUpperCase();
     const logPrefix = `[REQ-${requestId}]`;
 
     console.log(`\n==================================================`);
-    console.log(`${logPrefix} 🚀 Request Playlist Baru | ID Video: ${shortCode}`);
+    console.log(`${logPrefix} Request Playlist Baru | ID Video: ${shortCode}`);
     console.log(`==================================================`);
 
     if (!shortCode) {
-        console.error(`${logPrefix} ❌ Validation Error: Parameter ?id= kosong.`);
-        return res.status(400).json({ 
-            status: false, 
-            message: 'Parameter ?id= (kode video) wajib diisi' 
+        console.error(`${logPrefix} Validation Error: Parameter ?id= kosong.`);
+        return res.status(400).json({
+            status: false,
+            message: 'Parameter ?id= (kode video) wajib diisi'
         });
     }
 
@@ -68,10 +163,10 @@ app.get('/api/playlist', async (req, res) => {
 
         // 1. Rekonstruksi Full Embed URL
         const embedUrl = `${TARGET_HOST}/embed/${shortCode}?token=${FIXED_TOKEN}`;
-        console.log(`${logPrefix} 🔍 [STEP 1] Embed URL: ${embedUrl}`);
+        console.log(`${logPrefix} [STEP 1] Embed URL: ${embedUrl}`);
 
         // 2. Fetch Embed HTML Page
-        console.log(`${logPrefix} 📡 [STEP 2] Mengambil HTML halaman embed...`);
+        console.log(`${logPrefix} [STEP 2] Mengambil HTML halaman embed...`);
         const pageResponse = await globalThis.fetch(embedUrl, {
             headers: {
                 'User-Agent': USER_AGENT,
@@ -81,17 +176,17 @@ app.get('/api/playlist', async (req, res) => {
             }
         });
 
-        console.log(`${logPrefix} 📊 [STEP 2 Status]: ${pageResponse.status} ${pageResponse.statusText}`);
+        console.log(`${logPrefix} [STEP 2 Status]: ${pageResponse.status} ${pageResponse.statusText}`);
 
         if (!pageResponse.ok) {
             const errBody = await pageResponse.text();
-            console.error(`${logPrefix} ❌ [STEP 2 Error Body Preview]: ${errBody.substring(0, 300)}`);
+            console.error(`${logPrefix} [STEP 2 Error Body Preview]: ${errBody.substring(0, 300)}`);
             throw new Error(`Gagal mengambil halaman embed. Status HTTP: ${pageResponse.status}`);
         }
 
         const rawHtml = await pageResponse.text();
-        const rawCookies = pageResponse.headers.getSetCookie 
-            ? pageResponse.headers.getSetCookie().join('; ') 
+        const rawCookies = pageResponse.headers.getSetCookie
+            ? pageResponse.headers.getSetCookie().join('; ')
             : (pageResponse.headers.get('set-cookie') || '');
 
         // 3. Ekstraksi ID Panjang
@@ -99,11 +194,11 @@ app.get('/api/playlist', async (req, res) => {
         const longId = match ? match[1] : null;
 
         if (!longId) {
-            console.error(`${logPrefix} ❌ [STEP 3 Match Fail] Regex getPlaylist() tidak cocok dengan HTML.`);
+            console.error(`${logPrefix} [STEP 3 Match Fail] Regex getPlaylist() tidak cocok dengan HTML.`);
             throw new Error('Gagal menemukan ID video panjang pada pemanggilan getPlaylist() di HTML embed.');
         }
 
-        console.log(`${logPrefix} 🔑 [STEP 3] ID Panjang Ditemukan: ${longId}`);
+        console.log(`${logPrefix} [STEP 3] ID Panjang Ditemukan: ${longId}`);
 
         // 4. Clean Script Tags
         const cleanHtml = rawHtml.replace(/<script\b[^<]*(?:(?!<\/script>)<[^<]*)*<\/script>/gi, '');
@@ -169,7 +264,7 @@ app.get('/api/playlist', async (req, res) => {
                 urlStr = TARGET_HOST + urlStr;
             }
 
-            console.log(`${logPrefix} 🌐 [JSDOM Fetch Outgoing]: ${config.method || 'GET'} -> ${urlStr}`);
+            console.log(`${logPrefix} [JSDOM Fetch Outgoing]: ${config.method || 'GET'} -> ${urlStr}`);
 
             const mergedHeaders = {
                 'User-Agent': USER_AGENT,
@@ -198,10 +293,10 @@ app.get('/api/playlist', async (req, res) => {
             throw new Error('Fungsi window.getPlaylist tidak ditemukan setelah mengeksekusi app.js.');
         }
 
-        console.log(`${logPrefix} ⚙️ Memanggil window.getPlaylist('${longId}')...`);
+        console.log(`${logPrefix} Memanggil window.getPlaylist('${longId}')...`);
         const result = await window.getPlaylist(longId);
 
-        console.log(`${logPrefix} 🔬 [RAW RESULT DUMP]:`, JSON.stringify(result, null, 2));
+        console.log(`${logPrefix} [RAW RESULT DUMP]:`, JSON.stringify(result, null, 2));
 
         // 8. Ekstraksi Target URL M3U8 dari Property 'encrypted'
         let m3u8TargetUrl = null;
@@ -212,7 +307,7 @@ app.get('/api/playlist', async (req, res) => {
         }
 
         if (!m3u8TargetUrl) {
-            console.error(`${logPrefix} ❌ [Ekstraksi Gagal] Hasil dari getPlaylist tidak memiliki property URL valid.`);
+            console.error(`${logPrefix} [Ekstraksi Gagal] Hasil dari getPlaylist tidak memiliki property URL valid.`);
             throw new Error(`Gagal mengekstrak URL M3U8. Data yang diterima: ${JSON.stringify(result)}`);
         }
 
@@ -224,10 +319,10 @@ app.get('/api/playlist', async (req, res) => {
             m3u8TargetUrl = TARGET_HOST + m3u8TargetUrl;
         }
 
-        console.log(`${logPrefix} 🎯 Target Playlist URL: ${m3u8TargetUrl}`);
+        console.log(`${logPrefix} Target Playlist URL: ${m3u8TargetUrl}`);
 
         // 9. Fetch File M3U8 Langsung
-        console.log(`${logPrefix} 📥 Mengunduh M3U8 dari target URL...`);
+        console.log(`${logPrefix} Mengunduh M3U8 dari target URL...`);
         const m3u8Response = await globalThis.fetch(m3u8TargetUrl, {
             headers: {
                 'User-Agent': USER_AGENT,
@@ -238,11 +333,11 @@ app.get('/api/playlist', async (req, res) => {
             }
         });
 
-        console.log(`${logPrefix} 📊 Status Download Playlist: ${m3u8Response.status} ${m3u8Response.statusText}`);
+        console.log(`${logPrefix} Status Download Playlist: ${m3u8Response.status} ${m3u8Response.statusText}`);
 
         if (!m3u8Response.ok) {
             const errText = await m3u8Response.text();
-            console.error(`${logPrefix} ❌ Error Body: ${errText.substring(0, 300)}`);
+            console.error(`${logPrefix} Error Body: ${errText.substring(0, 300)}`);
             throw new Error(`Gagal mengunduh playlist. Status HTTP: ${m3u8Response.status}`);
         }
 
@@ -250,7 +345,7 @@ app.get('/api/playlist', async (req, res) => {
 
         // 10. Modifikasi URL Relatif Menjadi Absolut
         const modifiedM3u8 = convertM3u8ToAbsolute(rawM3u8Text, m3u8TargetUrl);
-        console.log(`${logPrefix} ✅ Selesai! Mengirimkan file M3U8 ke user.`);
+        console.log(`${logPrefix} Selesai! Mengirimkan file M3U8 ke user.`);
 
         res.setHeader('Content-Type', 'application/vnd.apple.mpegurl');
         res.setHeader('Content-Disposition', `inline; filename="${shortCode}.m3u8"`);
@@ -261,7 +356,7 @@ app.get('/api/playlist', async (req, res) => {
 
     } catch (error) {
         console.error(`\n==================================================`);
-        console.error(`${logPrefix} 💥 [API ERROR EXCEPTION]`);
+        console.error(`${logPrefix} [API ERROR EXCEPTION]`);
         console.error(`${logPrefix} Message: ${error.message}`);
         console.error(`${logPrefix} Stack Trace:\n`, error.stack);
         console.error(`==================================================\n`);
@@ -283,5 +378,5 @@ app.get('/', (req, res) => {
 });
 
 app.listen(PORT, '0.0.0.0', () => {
-    console.log(`🚀 API Server berjalan pada port ${PORT}`);
+    console.log(`API Server berjalan pada port ${PORT}`);
 });
