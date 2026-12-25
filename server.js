@@ -17,6 +17,19 @@ const USER_AGENT = 'Mozilla/5.0 (Windows NT 10.0; Win64; x64) AppleWebKit/537.36
 const RAKUTEN_REFERER = 'https://channel.rakuten.co.jp/';
 const EZDRM_PROXY_PREFIX = 'https://widevine-dash.ezdrm.com/proxy?pX=97B7F0&token=';
 
+// Konfigurasi Abema Replay Proxy
+const ABEMA_SCHEDULE_URL = 'https://raw.githubusercontent.com/herycp/epg-Abema/refs/heads/main/dist/epg/catchup_slots.json';
+const ABEMA_PLAYLIST_URL = 'https://raw.githubusercontent.com/herycp/Playlist-abema/refs/heads/main/playlist.m3u';
+const ABEMA_REPLAY_RAW_BASE = 'https://raw.githubusercontent.com/herycp/replay-abema/refs/heads/main';
+const ABEMA_IO_API = 'https://api.abema.io';
+const ABEMA_CACHE_TTL_MS = 5 * 60 * 1000;
+
+const abemaCache = {
+    schedule: { ts: 0, data: null },
+    playlistKeys: { ts: 0, byKidHex: new Map(), bySlot: new Map() },
+    replayChannels: new Map(),
+};
+
 app.use(cors());
 
 // Helper: Mengubah URL relatif di dalam file M3U8 menjadi URL absolut
@@ -44,7 +57,161 @@ function isValidHttpUrl(rawUrl) {
     }
 }
 
-// Health Check Endpoint (Dipakai Koyeb Health Check / Ping UptimeRobot)
+function parseStartUtc(raw) {
+    if (raw === undefined || raw === null) return NaN;
+    const s = String(raw).trim();
+    if (!s) return NaN;
+    if (/^\d+$/.test(s)) {
+        const n = Number(s);
+        return n > 1e12 ? Math.floor(n / 1000) : n;
+    }
+    const ms = Date.parse(s);
+    return Number.isNaN(ms) ? NaN : Math.floor(ms / 1000);
+}
+
+function toHex32(val) {
+    if (!val) return '';
+    const s = String(val).trim();
+    const hexCandidate = s.replace(/-/g, '').toLowerCase();
+    if (/^[0-9a-f]{32}$/.test(hexCandidate)) return hexCandidate;
+    const b64 = s.replace(/-/g, '+').replace(/_/g, '/') + '='.repeat((4 - (s.length % 4)) % 4);
+    try {
+        const buf = Buffer.from(b64, 'base64');
+        if (buf.length === 16) return buf.toString('hex').toLowerCase();
+    } catch (_) {}
+    return '';
+}
+
+async function getAbemaScheduleCached() {
+    const now = Date.now();
+    if (abemaCache.schedule.data && (now - abemaCache.schedule.ts) < ABEMA_CACHE_TTL_MS) {
+        return abemaCache.schedule.data;
+    }
+    const res = await globalThis.fetch(ABEMA_SCHEDULE_URL, { headers: { 'User-Agent': USER_AGENT } });
+    if (!res.ok) throw new Error(`Gagal ambil jadwal Abema (HTTP ${res.status})`);
+    const json = await res.json();
+    abemaCache.schedule = { ts: now, data: json };
+    return json;
+}
+
+function parseClearKeyPairsFromM3u(m3uText) {
+    const byKidHex = new Map();
+    const bySlot = new Map();
+    const lines = String(m3uText || '').split(/\r?\n/);
+    let currentSlot = '';
+
+    for (const line of lines) {
+        const slotMatch = line.match(/slot[_-]?id[=:"'\s]+([A-Za-z0-9_-]+)/i);
+        if (slotMatch) currentSlot = slotMatch[1];
+
+        const kvMatches = [...line.matchAll(/([0-9a-fA-F-]{32,36}|[A-Za-z0-9_-]{20,24}):([0-9a-fA-F]{32}|[A-Za-z0-9_-]{20,24})/g)];
+        for (const m of kvMatches) {
+            const kidHex = toHex32(m[1]);
+            const kHex = toHex32(m[2]);
+            if (kidHex && kHex) {
+                const entry = {
+                    kidHex,
+                    kHex,
+                    kidB64: Buffer.from(kidHex, 'hex').toString('base64url'),
+                    kB64: Buffer.from(kHex, 'hex').toString('base64url'),
+                };
+                byKidHex.set(kidHex, entry);
+                if (currentSlot) {
+                    const arr = bySlot.get(currentSlot) || [];
+                    if (!arr.some(x => x.kidHex === kidHex)) arr.push(entry);
+                    bySlot.set(currentSlot, arr);
+                }
+            }
+        }
+    }
+    return { byKidHex, bySlot };
+}
+
+async function getPlaylistKeysCached() {
+    const now = Date.now();
+    if ((now - abemaCache.playlistKeys.ts) < ABEMA_CACHE_TTL_MS && abemaCache.playlistKeys.byKidHex.size > 0) {
+        return abemaCache.playlistKeys;
+    }
+    const res = await globalThis.fetch(ABEMA_PLAYLIST_URL, { headers: { 'User-Agent': USER_AGENT } });
+    if (!res.ok) throw new Error(`Gagal ambil playlist.m3u (HTTP ${res.status})`);
+    const text = await res.text();
+    const parsed = parseClearKeyPairsFromM3u(text);
+    abemaCache.playlistKeys = { ts: now, ...parsed };
+    return abemaCache.playlistKeys;
+}
+
+async function getReplayChannelBundleCached(channel) {
+    const now = Date.now();
+    const cached = abemaCache.replayChannels.get(channel);
+    if (cached && (now - cached.ts) < ABEMA_CACHE_TTL_MS) {
+        return cached.data;
+    }
+    const url = `${ABEMA_REPLAY_RAW_BASE}/bundles/${encodeURIComponent(channel)}.json`;
+    const res = await globalThis.fetch(url, { headers: { 'User-Agent': USER_AGENT } });
+    if (!res.ok) return null;
+    const data = await res.json();
+    abemaCache.replayChannels.set(channel, { ts: now, data });
+    return data;
+}
+
+function matchSlotFromSchedule(scheduleDoc, channel, startSec) {
+    const channelsObj = scheduleDoc?.channels || {};
+    const rows = channelsObj[channel];
+    if (!Array.isArray(rows) || rows.length === 0) return null;
+
+    for (const row of rows) {
+        if (!Array.isArray(row) || row.length < 3) continue;
+        const s = Number(row[0] || 0);
+        const e = Number(row[1] || 0);
+        const slotId = String(row[2] || '').trim();
+        const programId = row[3] ? String(row[3]) : '';
+        if (slotId && startSec >= s && (e === 0 || startSec <= e)) {
+            return { start_at: s, end_at: e, slot_id: slotId, program_id: programId, match_type: 'exact_range' };
+        }
+    }
+
+    let best = null;
+    let bestDiff = Infinity;
+    for (const row of rows) {
+        if (!Array.isArray(row) || row.length < 3) continue;
+        const s = Number(row[0] || 0);
+        const e = Number(row[1] || 0);
+        const slotId = String(row[2] || '').trim();
+        const programId = row[3] ? String(row[3]) : '';
+        if (!slotId || s <= 0) continue;
+        const diff = Math.abs(s - startSec);
+        if (diff < bestDiff) {
+            bestDiff = diff;
+            best = { start_at: s, end_at: e, slot_id: slotId, program_id: programId, match_type: 'nearest_start' };
+        }
+    }
+    return best;
+}
+
+async function extractKidsFromMpdUrl(mpdUrl) {
+    if (!isValidHttpUrl(mpdUrl)) return [];
+    const res = await globalThis.fetch(mpdUrl, {
+        headers: {
+            'User-Agent': USER_AGENT,
+            'Origin': 'https://abema.tv',
+            'Referer': 'https://abema.tv/',
+        }
+    });
+    if (!res.ok) return [];
+    const xml = await res.text();
+    const kids = new Set();
+    for (const m of xml.matchAll(/default_KID=["']([^"']+)["']/gi)) {
+        for (const tok of m[1].split(/\s+/)) {
+            const hex = toHex32(tok);
+            if (hex && hex !== '00000000000000000000000000000000') {
+                kids.add(hex);
+            }
+        }
+    }
+    return [...kids];
+}
+
+// Health Check Endpoint
 app.get('/health', (req, res) => {
     res.status(200).json({
         status: 'ok',
@@ -92,7 +259,6 @@ app.all('/api/rakuten/playlist.m3u', async (req, res) => {
     }
 
     try {
-        // Jika stream berupa M3U8/HLS, coba normalisasi URL relatif menjadi absolut
         let resolvedStreamUrl = streamUrl;
         if (streamUrl.toLowerCase().includes('.m3u8')) {
             const upstreamRes = await globalThis.fetch(streamUrl, {
@@ -134,6 +300,130 @@ app.all('/api/rakuten/playlist.m3u', async (req, res) => {
     }
 });
 
+// Proxy Replay Abema (GET & HEAD)
+app.all('/api/abema/replay.m3u', async (req, res) => {
+    if (req.method !== 'GET' && req.method !== 'HEAD') {
+        return res.status(405).json({ status: false, message: 'Method not allowed' });
+    }
+
+    const channel = typeof req.query.channel === 'string' ? req.query.channel.trim() : '';
+    const startSec = parseStartUtc(req.query.start);
+
+    if (!channel || Number.isNaN(startSec) || startSec <= 0) {
+        return res.status(400).json({
+            status: false,
+            message: 'Parameter ?channel= dan ?start= (epoch UTC detik) wajib valid'
+        });
+    }
+
+    res.setHeader('Content-Type', 'application/vnd.apple.mpegurl; charset=utf-8');
+    res.setHeader('Content-Disposition', `inline; filename="${channel}_replay.m3u"`);
+    res.setHeader('Access-Control-Allow-Origin', '*');
+    res.setHeader('Cache-Control', 'no-cache, no-store, must-revalidate');
+
+    if (req.method === 'HEAD') {
+        return res.status(200).end();
+    }
+
+    try {
+        const scheduleDoc = await getAbemaScheduleCached();
+        const matched = matchSlotFromSchedule(scheduleDoc, channel, startSec);
+        if (!matched) {
+            return res.status(404).json({
+                status: false,
+                message: `Slot tidak ditemukan untuk channel=${channel} start=${startSec}`
+            });
+        }
+
+        const nowSec = Math.floor(Date.now() / 1000);
+        const isEnded = matched.end_at > 0 && nowSec >= matched.end_at;
+        const mode = isEnded ? 'replay_archive' : 'chase_live';
+
+        let mpdUrl = '';
+        try {
+            const slotRes = await globalThis.fetch(`${ABEMA_IO_API}/v1/media/slots/${encodeURIComponent(matched.slot_id)}`, {
+                headers: {
+                    'User-Agent': USER_AGENT,
+                    'Origin': 'https://abema.tv',
+                    'Referer': 'https://abema.tv/',
+                }
+            });
+            if (slotRes.ok) {
+                const slotJson = await slotRes.json();
+                const slotObj = slotJson?.slot || {};
+                const dashSlot = slotObj?.playback?.dash || '';
+                const dashChase = slotObj?.chasePlayback?.dash || '';
+                mpdUrl = isEnded ? (dashSlot || dashChase) : (dashChase || dashSlot);
+            }
+        } catch (_) {}
+
+        const kidsHex = mpdUrl ? await extractKidsFromMpdUrl(mpdUrl) : [];
+        const pairs = [];
+
+        if (!isEnded) {
+            const pl = await getPlaylistKeysCached();
+            for (const kidHex of kidsHex) {
+                const found = pl.byKidHex.get(kidHex);
+                if (found && !pairs.some(p => p.kidHex === found.kidHex)) {
+                    pairs.push(found);
+                }
+            }
+            if (pairs.length === 0 && pl.bySlot.has(matched.slot_id)) {
+                for (const entry of pl.bySlot.get(matched.slot_id)) {
+                    if (!pairs.some(p => p.kidHex === entry.kidHex)) {
+                        pairs.push(entry);
+                    }
+                }
+            }
+        } else {
+            const bundle = await getReplayChannelBundleCached(channel);
+            const slotRec = bundle?.slots?.[matched.slot_id];
+            const keysArr = Array.isArray(slotRec?.keys) ? slotRec.keys : [];
+            for (const item of keysArr) {
+                const kidHex = toHex32(item?.kid);
+                const kHex = toHex32(item?.k);
+                if (kidHex && kHex) {
+                    if (kidsHex.length === 0 || kidsHex.includes(kidHex)) {
+                        if (!pairs.some(p => p.kidHex === kidHex)) {
+                            pairs.push({
+                                kidHex,
+                                kHex,
+                                kidB64: Buffer.from(kidHex, 'hex').toString('base64url'),
+                                kB64: Buffer.from(kHex, 'hex').toString('base64url'),
+                            });
+                        }
+                    }
+                }
+            }
+        }
+
+        const keyPairsStr = pairs.map(p => `${p.kidHex}:${p.kHex}`).join(',');
+        const title = `Abema ${channel} (${matched.slot_id}) [${mode}]`;
+
+        let m3u = '#EXTM3U\r\n';
+        m3u += `#EXT-X-ABEMA-MODE:${mode}\r\n`;
+        m3u += `#EXT-X-ABEMA-SLOT:${matched.slot_id}\r\n`;
+        m3u += `#EXT-X-ABEMA-END-UTC:${matched.end_at}\r\n`;
+        if (keyPairsStr) {
+            m3u += '#KODIPROP:inputstream.adaptive.license_type=clearkey\r\n';
+            m3u += `#KODIPROP:inputstream.adaptive.license_key=${keyPairsStr}\r\n`;
+        }
+        m3u += `#EXTINF:-1,${title}\r\n`;
+        if (mpdUrl) {
+            m3u += `${mpdUrl}\r\n`;
+        }
+
+        return res.status(200).send(m3u);
+    } catch (err) {
+        console.error('[ABEMA-REPLAY] Error:', err);
+        return res.status(502).json({
+            status: false,
+            message: 'Gagal memproses replay Abema',
+            error: err.message
+        });
+    }
+});
+
 app.get('/api/playlist', async (req, res) => {
     const { id: shortCode } = req.query;
 
@@ -161,11 +451,9 @@ app.get('/api/playlist', async (req, res) => {
         }
         const appJsContent = fs.readFileSync(appJsPath, 'utf8');
 
-        // 1. Rekonstruksi Full Embed URL
         const embedUrl = `${TARGET_HOST}/embed/${shortCode}?token=${FIXED_TOKEN}`;
         console.log(`${logPrefix} [STEP 1] Embed URL: ${embedUrl}`);
 
-        // 2. Fetch Embed HTML Page
         console.log(`${logPrefix} [STEP 2] Mengambil HTML halaman embed...`);
         const pageResponse = await globalThis.fetch(embedUrl, {
             headers: {
@@ -189,7 +477,6 @@ app.get('/api/playlist', async (req, res) => {
             ? pageResponse.headers.getSetCookie().join('; ')
             : (pageResponse.headers.get('set-cookie') || '');
 
-        // 3. Ekstraksi ID Panjang
         const match = rawHtml.match(/getPlaylist\(\s*[`'"]([a-f0-9]{32})[`'"]\s*\)/i);
         const longId = match ? match[1] : null;
 
@@ -200,10 +487,8 @@ app.get('/api/playlist', async (req, res) => {
 
         console.log(`${logPrefix} [STEP 3] ID Panjang Ditemukan: ${longId}`);
 
-        // 4. Clean Script Tags
         const cleanHtml = rawHtml.replace(/<script\b[^<]*(?:(?!<\/script>)<[^<]*)*<\/script>/gi, '');
 
-        // 5. Inisialisasi JSDOM
         dom = new JSDOM(cleanHtml, {
             runScripts: 'dangerously',
             url: embedUrl,
@@ -253,7 +538,6 @@ app.get('/api/playlist', async (req, res) => {
         window.Uint8Array = globalThis.Uint8Array;
         window.ArrayBuffer = globalThis.ArrayBuffer;
 
-        // 6. Interceptor Fetch
         window.fetch = async function(resource, config = {}) {
             let urlStr = typeof resource === 'string' ? resource : (resource.url || resource.href || String(resource));
 
@@ -286,7 +570,6 @@ app.get('/api/playlist', async (req, res) => {
             });
         };
 
-        // 7. Eksekusi app.js
         window.eval(appJsContent);
 
         if (typeof window.getPlaylist !== 'function') {
@@ -298,7 +581,6 @@ app.get('/api/playlist', async (req, res) => {
 
         console.log(`${logPrefix} [RAW RESULT DUMP]:`, JSON.stringify(result, null, 2));
 
-        // 8. Ekstraksi Target URL M3U8 dari Property 'encrypted'
         let m3u8TargetUrl = null;
         if (typeof result === 'string') {
             m3u8TargetUrl = result;
@@ -311,7 +593,6 @@ app.get('/api/playlist', async (req, res) => {
             throw new Error(`Gagal mengekstrak URL M3U8. Data yang diterima: ${JSON.stringify(result)}`);
         }
 
-        // Tambahkan domain jika path berbentuk relatif (/playlist/e8e456...)
         if (!m3u8TargetUrl.startsWith('http')) {
             if (!m3u8TargetUrl.startsWith('/')) {
                 m3u8TargetUrl = '/' + m3u8TargetUrl;
@@ -321,7 +602,6 @@ app.get('/api/playlist', async (req, res) => {
 
         console.log(`${logPrefix} Target Playlist URL: ${m3u8TargetUrl}`);
 
-        // 9. Fetch File M3U8 Langsung
         console.log(`${logPrefix} Mengunduh M3U8 dari target URL...`);
         const m3u8Response = await globalThis.fetch(m3u8TargetUrl, {
             headers: {
@@ -342,8 +622,6 @@ app.get('/api/playlist', async (req, res) => {
         }
 
         const rawM3u8Text = await m3u8Response.text();
-
-        // 10. Modifikasi URL Relatif Menjadi Absolut
         const modifiedM3u8 = convertM3u8ToAbsolute(rawM3u8Text, m3u8TargetUrl);
         console.log(`${logPrefix} Selesai! Mengirimkan file M3U8 ke user.`);
 
@@ -353,7 +631,6 @@ app.get('/api/playlist', async (req, res) => {
         res.setHeader('Cache-Control', 'no-cache, no-store, must-revalidate');
 
         return res.status(200).send(modifiedM3u8);
-
     } catch (error) {
         console.error(`\n==================================================`);
         console.error(`${logPrefix} [API ERROR EXCEPTION]`);
