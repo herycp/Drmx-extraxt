@@ -24,6 +24,8 @@ const EZDRM_PROXY_PREFIX = process.env.EZDRM_PROXY_PREFIX || 'https://widevine-d
 const ABEMA_SCHEDULE_URL = process.env.ABEMA_SCHEDULE_URL || 'https://raw.githubusercontent.com/herycp/epg-Abema/refs/heads/main/dist/epg/catchup_slots.json';
 const ABEMA_PLAYLIST_URL = process.env.ABEMA_PLAYLIST_URL || 'https://raw.githubusercontent.com/herycp/Playlist-abema/refs/heads/main/playlist.m3u';
 const ABEMA_REPLAY_RAW_BASE = process.env.ABEMA_REPLAY_RAW_BASE || 'https://raw.githubusercontent.com/herycp/replay-abema/refs/heads/main';
+const ABEMA_JWK_CHANNELS_BASE = process.env.ABEMA_JWK_CHANNELS_BASE || 'https://raw.githubusercontent.com/herycp/Db-keyAbm/refs/heads/main/dist/clearkey/channels';
+const ABEMA_JWK_TTL_MS = Number(process.env.ABEMA_JWK_TTL_MS || 5 * 60 * 1000);
 const ABEMA_IO_API = 'https://api.abema.io';
 const ABEMA_VOD_CDN_BASE = 'https://vod-abematv.akamaized.net';
 
@@ -62,8 +64,10 @@ const abemaCache = {
     schedule: { ts: 0, data: null },
     playlistKeys: { ts: 0, byKidB64: new Map(), bySlot: new Map() },
     replayChannels: new BoundedMap(MAX_REPLAY_CHANNELS_CACHE),
+    jwkChannels: new BoundedMap(MAX_REPLAY_CHANNELS_CACHE),
 };
 
+const abemaJwkInflight = new Map();
 const abemaLicenseCache = new BoundedMap(MAX_LICENSE_CACHE);
 
 app.use(cors());
@@ -141,6 +145,133 @@ function toB64Url16(val) {
         if (buf.length === 16) return buf.toString('base64url');
     } catch (_) {}
     return s.replace(/\+/g, '-').replace(/\//g, '_').replace(/=+$/, '');
+}
+
+function isSafeChannelSlug(channel) {
+    return typeof channel === 'string' && /^[A-Za-z0-9._-]{1,100}$/.test(channel.trim());
+}
+
+function normalizeChannelJsonToJwk(rawJson) {
+    const out = [];
+    const seen = new Set();
+
+    const pushEntry = (kidRaw, kRaw) => {
+        const kid = toB64Url16(kidRaw);
+        const k = toB64Url16(kRaw);
+        if (!kid || !k || kid === ZERO_UUID_B64URL) return;
+        if (seen.has(kid)) return;
+        seen.add(kid);
+        out.push({ kty: 'oct', kid, k });
+    };
+
+    const consumeArray = (arr) => {
+        if (!Array.isArray(arr)) return;
+        for (const item of arr) {
+            if (!item || typeof item !== 'object') continue;
+            pushEntry(
+                item.kid ?? item.kidHex ?? item.keyId,
+                item.k ?? item.key ?? item.clearKey
+            );
+        }
+    };
+
+    if (Array.isArray(rawJson)) {
+        consumeArray(rawJson);
+        return out;
+    }
+
+    if (rawJson && typeof rawJson === 'object') {
+        if (Array.isArray(rawJson.keys)) consumeArray(rawJson.keys);
+        if (Array.isArray(rawJson.clearkeys)) consumeArray(rawJson.clearkeys);
+        if (out.length === 0) {
+            for (const [kId, kVal] of Object.entries(rawJson)) {
+                if (typeof kVal === 'string') {
+                    pushEntry(kId, kVal);
+                }
+            }
+        }
+    }
+
+    return out;
+}
+
+async function getChannelJwkKeysCached(channel, forceRefresh = false) {
+    const ch = String(channel || '').trim();
+    if (!isSafeChannelSlug(ch)) return [];
+
+    const now = Date.now();
+    const cached = abemaCache.jwkChannels.get(ch);
+    if (!forceRefresh && cached && (now - cached.ts) < ABEMA_JWK_TTL_MS) {
+        return cached.keys;
+    }
+
+    if (abemaJwkInflight.has(ch)) {
+        return abemaJwkInflight.get(ch);
+    }
+
+    const promise = (async () => {
+        const base = ABEMA_JWK_CHANNELS_BASE.replace(/\/+$/, '');
+        const url = `${base}/${encodeURIComponent(ch)}.json`;
+        try {
+            const res = await fetchWithTimeout(url, {
+                headers: { 'User-Agent': USER_AGENT }
+            });
+            if (!res.ok) {
+                return cached?.keys || [];
+            }
+            const json = await res.json();
+            const keys = normalizeChannelJsonToJwk(json);
+            abemaCache.jwkChannels.set(ch, { ts: Date.now(), keys });
+            return keys;
+        } catch (err) {
+            console.warn(`[ABEMA-JWK] Gagal fetch ${ch}.json:`, err.message);
+            return cached?.keys || [];
+        } finally {
+            abemaJwkInflight.delete(ch);
+        }
+    })();
+
+    abemaJwkInflight.set(ch, promise);
+    return promise;
+}
+
+function extractRequestedKidsFromReq(req) {
+    const kids = [];
+    const singleKidQuery = typeof req.query.kid === 'string' ? req.query.kid.trim() : '';
+    if (singleKidQuery) {
+        const norm = toB64Url16(singleKidQuery);
+        if (norm) kids.push(norm);
+    }
+
+    if (req.body) {
+        let bodyJson = null;
+        if (Buffer.isBuffer(req.body)) {
+            const utf8 = req.body.toString('utf8').trim();
+            if (utf8.startsWith('{')) {
+                try { bodyJson = JSON.parse(utf8); } catch (_) {}
+            } else if (req.body.length > 0 && req.body.length % 16 === 0) {
+                for (let i = 0; i < req.body.length; i += 16) {
+                    kids.push(req.body.subarray(i, i + 16).toString('base64url'));
+                }
+            }
+        } else if (typeof req.body === 'string') {
+            const trimmed = req.body.trim();
+            if (trimmed.startsWith('{')) {
+                try { bodyJson = JSON.parse(trimmed); } catch (_) {}
+            }
+        } else if (typeof req.body === 'object') {
+            bodyJson = req.body;
+        }
+
+        if (bodyJson && Array.isArray(bodyJson.kids)) {
+            for (const k of bodyJson.kids) {
+                const norm = toB64Url16(k);
+                if (norm) kids.push(norm);
+            }
+        }
+    }
+
+    return [...new Set(kids)];
 }
 
 async function getAbemaScheduleCached() {
@@ -437,6 +568,43 @@ app.get('/health', (req, res) => {
     });
 });
 
+app.all('/api/abema/clearkey/jwk', async (req, res) => {
+    const channel = typeof req.query.channel === 'string' ? req.query.channel.trim() : '';
+    const forceRefresh = String(req.query.refresh || '') === '1';
+
+    res.setHeader('Content-Type', 'application/json; charset=utf-8');
+    res.setHeader('Access-Control-Allow-Origin', '*');
+    res.setHeader('Cache-Control', 'no-cache, no-store, must-revalidate');
+
+    if (!channel || !isSafeChannelSlug(channel)) {
+        return res.status(400).json({ error: 'Parameter channel wajib valid' });
+    }
+
+    const pool = await getChannelJwkKeysCached(channel, forceRefresh);
+    if (!pool || pool.length === 0) {
+        return res.status(404).json({ error: `No JWK keys found for channel ${channel}` });
+    }
+
+    const requestedKids = extractRequestedKidsFromReq(req);
+    let keys = pool;
+
+    if (requestedKids.length > 0) {
+        const map = new Map(pool.map(item => [item.kid, item]));
+        keys = requestedKids.map(k => map.get(k)).filter(Boolean);
+        if (keys.length === 0) {
+            return res.status(404).json({ error: 'Requested KID not found in channel JWK' });
+        }
+    }
+
+    res.setHeader('X-Abema-Channel', channel);
+    res.setHeader('X-Abema-Key-Count', String(keys.length));
+
+    return res.status(200).json({
+        keys,
+        type: 'temporary'
+    });
+});
+
 app.all('/api/abema/mpd', async (req, res) => {
     if (req.method !== 'GET' && req.method !== 'HEAD') {
         return res.status(405).json({ status: false, message: 'Method not allowed' });
@@ -509,7 +677,6 @@ app.all('/api/abema/mpd', async (req, res) => {
 
 app.all('/api/abema/clearkey/license', async (req, res) => {
     const channel = typeof req.query.channel === 'string' ? req.query.channel.trim() : '';
-    const singleKidQuery = typeof req.query.kid === 'string' ? req.query.kid.trim() : '';
 
     res.setHeader('Content-Type', 'application/json; charset=utf-8');
     res.setHeader('Access-Control-Allow-Origin', '*');
@@ -549,50 +716,32 @@ app.all('/api/abema/clearkey/license', async (req, res) => {
         }
     }
 
+    const requestedKids = extractRequestedKidsFromReq(req);
+
     if (!pairs || pairs.length === 0) {
+        const jwkPool = await getChannelJwkKeysCached(channel, false);
+        if (jwkPool.length > 0) {
+            let fallbackKeys = jwkPool;
+            if (requestedKids.length > 0) {
+                const map = new Map(jwkPool.map(item => [item.kid, item]));
+                fallbackKeys = requestedKids.map(k => map.get(k)).filter(Boolean);
+            }
+            if (fallbackKeys.length > 0) {
+                res.setHeader('X-Abema-Key-Source', 'db-keyabm-jwk');
+                return res.status(200).json({
+                    keys: fallbackKeys,
+                    type: 'temporary'
+                });
+            }
+        }
         return res.status(404).json({ error: 'No keys found for this slot' });
-    }
-
-    const requestedKids = [];
-    if (singleKidQuery) {
-        const norm = toB64Url16(singleKidQuery);
-        if (norm) requestedKids.push(norm);
-    }
-
-    if (req.body) {
-        let bodyJson = null;
-        if (Buffer.isBuffer(req.body)) {
-            const utf8 = req.body.toString('utf8').trim();
-            if (utf8.startsWith('{')) {
-                try { bodyJson = JSON.parse(utf8); } catch (_) {}
-            } else if (req.body.length > 0 && req.body.length % 16 === 0) {
-                for (let i = 0; i < req.body.length; i += 16) {
-                    requestedKids.push(req.body.subarray(i, i + 16).toString('base64url'));
-                }
-            }
-        } else if (typeof req.body === 'string') {
-            const trimmed = req.body.trim();
-            if (trimmed.startsWith('{')) {
-                try { bodyJson = JSON.parse(trimmed); } catch (_) {}
-            }
-        } else if (typeof req.body === 'object') {
-            bodyJson = req.body;
-        }
-
-        if (bodyJson && Array.isArray(bodyJson.kids)) {
-            for (const k of bodyJson.kids) {
-                const norm = toB64Url16(k);
-                if (norm) requestedKids.push(norm);
-            }
-        }
     }
 
     const pairMap = new Map(pairs.map(p => [p.kidB64, p]));
     let selected = pairs;
 
     if (requestedKids.length > 0) {
-        const uniqueKids = [...new Set(requestedKids)];
-        selected = uniqueKids.map(k => pairMap.get(k)).filter(Boolean);
+        selected = requestedKids.map(k => pairMap.get(k)).filter(Boolean);
         if (selected.length === 0) {
             return res.status(404).json({ error: 'Requested KID not found in slot keys' });
         }
@@ -634,6 +783,7 @@ app.get('/api/abema/meta', async (req, res) => {
             drm: {
                 scheme: 'clearkey',
                 license_url: licenseUrl,
+                jwk_url: `${baseUrl}/api/abema/clearkey/jwk?channel=${encodeURIComponent(channel)}`,
                 key_count: data.pairs.length,
             }
         });
