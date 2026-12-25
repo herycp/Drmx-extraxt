@@ -210,6 +210,29 @@ async function extractKidsFromMpdUrl(mpdUrl) {
     return [...kids];
 }
 
+// Menghitung durasi positif untuk #EXTINF agar lolos regex parser OTT Navigator
+function computeExtinfDuration(matched, startSec, nowSec, fallbackSec = 1800) {
+    const s = Number(matched?.start_at || 0);
+    const e = Number(matched?.end_at || 0);
+
+    if (s > 0 && e > s) {
+        if (nowSec > s && nowSec < e) {
+            return Math.max(1, nowSec - s);
+        }
+        return Math.max(1, e - s);
+    }
+
+    if (s > 0 && nowSec > s) {
+        return Math.max(1, nowSec - s);
+    }
+
+    if (Number.isFinite(startSec) && startSec > 0 && nowSec > startSec) {
+        return Math.max(1, nowSec - startSec);
+    }
+
+    return Math.max(1, fallbackSec);
+}
+
 // Health Check Endpoint
 app.get('/health', (req, res) => {
     res.status(200).json({
@@ -299,7 +322,7 @@ app.all('/api/rakuten/playlist.m3u', async (req, res) => {
     }
 });
 
-// Proxy Replay Abema (GET & HEAD) — konsisten base64url + selalu sertakan link slot
+// Proxy Replay Abema (GET & HEAD) — konsisten base64url + EXTINF positif + selalu sertakan link slot
 app.all('/api/abema/replay.m3u', async (req, res) => {
     if (req.method !== 'GET' && req.method !== 'HEAD') {
         return res.status(405).json({ status: false, message: 'Method not allowed' });
@@ -337,6 +360,7 @@ app.all('/api/abema/replay.m3u', async (req, res) => {
         const nowSec = Math.floor(Date.now() / 1000);
         const isEnded = matched.end_at > 0 && nowSec >= matched.end_at;
         const mode = isEnded ? 'replay_archive' : 'chase_live';
+        const durationSec = computeExtinfDuration(matched, startSec, nowSec);
         const slotApiUrl = `${ABEMA_IO_API}/v1/media/slots/${encodeURIComponent(matched.slot_id)}`;
 
         let dashSlot = '';
@@ -404,13 +428,14 @@ app.all('/api/abema/replay.m3u', async (req, res) => {
         m3u += `#EXT-X-ABEMA-SLOT:${matched.slot_id}\r\n`;
         m3u += `#EXT-X-ABEMA-SLOT-API:${slotApiUrl}\r\n`;
         m3u += `#EXT-X-ABEMA-END-UTC:${matched.end_at}\r\n`;
+        m3u += `#EXT-X-ABEMA-DURATION:${durationSec}\r\n`;
         if (dashSlot) m3u += `#EXT-X-ABEMA-MPD-SLOT:${dashSlot}\r\n`;
         if (dashChase) m3u += `#EXT-X-ABEMA-MPD-CHASE:${dashChase}\r\n`;
         if (keyPairsStr) {
             m3u += '#KODIPROP:inputstream.adaptive.license_type=clearkey\r\n';
             m3u += `#KODIPROP:inputstream.adaptive.license_key=${keyPairsStr}\r\n`;
         }
-        m3u += `#EXTINF:-1,${title}\r\n`;
+        m3u += `#EXTINF:${durationSec},${title}\r\n`;
         m3u += `${streamLink}\r\n`;
 
         return res.status(200).send(m3u);
