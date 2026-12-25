@@ -23,10 +23,11 @@ const ABEMA_PLAYLIST_URL = 'https://raw.githubusercontent.com/herycp/Playlist-ab
 const ABEMA_REPLAY_RAW_BASE = 'https://raw.githubusercontent.com/herycp/replay-abema/refs/heads/main';
 const ABEMA_IO_API = 'https://api.abema.io';
 const ABEMA_CACHE_TTL_MS = 5 * 60 * 1000;
+const ZERO_UUID_B64URL = 'AAAAAAAAAAAAAAAAAAAAAA';
 
 const abemaCache = {
     schedule: { ts: 0, data: null },
-    playlistKeys: { ts: 0, byKidHex: new Map(), bySlot: new Map() },
+    playlistKeys: { ts: 0, byKidB64: new Map(), bySlot: new Map() },
     replayChannels: new Map(),
 };
 
@@ -69,17 +70,20 @@ function parseStartUtc(raw) {
     return Number.isNaN(ms) ? NaN : Math.floor(ms / 1000);
 }
 
-function toHex32(val) {
+// Normalisasi KID / K ke base64url tanpa padding (menerima hex 32-char atau base64/base64url)
+function toB64Url16(val) {
     if (!val) return '';
     const s = String(val).trim();
     const hexCandidate = s.replace(/-/g, '').toLowerCase();
-    if (/^[0-9a-f]{32}$/.test(hexCandidate)) return hexCandidate;
+    if (/^[0-9a-f]{32}$/.test(hexCandidate)) {
+        return Buffer.from(hexCandidate, 'hex').toString('base64url');
+    }
     const b64 = s.replace(/-/g, '+').replace(/_/g, '/') + '='.repeat((4 - (s.length % 4)) % 4);
     try {
         const buf = Buffer.from(b64, 'base64');
-        if (buf.length === 16) return buf.toString('hex').toLowerCase();
+        if (buf.length === 16) return buf.toString('base64url');
     } catch (_) {}
-    return '';
+    return s.replace(/\+/g, '-').replace(/\//g, '_').replace(/=+$/, '');
 }
 
 async function getAbemaScheduleCached() {
@@ -95,7 +99,7 @@ async function getAbemaScheduleCached() {
 }
 
 function parseClearKeyPairsFromM3u(m3uText) {
-    const byKidHex = new Map();
+    const byKidB64 = new Map();
     const bySlot = new Map();
     const lines = String(m3uText || '').split(/\r?\n/);
     let currentSlot = '';
@@ -104,32 +108,27 @@ function parseClearKeyPairsFromM3u(m3uText) {
         const slotMatch = line.match(/slot[_-]?id[=:"'\s]+([A-Za-z0-9_-]+)/i);
         if (slotMatch) currentSlot = slotMatch[1];
 
-        const kvMatches = [...line.matchAll(/([0-9a-fA-F-]{32,36}|[A-Za-z0-9_-]{20,24}):([0-9a-fA-F]{32}|[A-Za-z0-9_-]{20,24})/g)];
+        const kvMatches = [...line.matchAll(/([0-9a-fA-F-]{32,36}|[A-Za-z0-9_-]{20,26}=*):([0-9a-fA-F]{32}|[A-Za-z0-9_-]{20,26}=*)/g)];
         for (const m of kvMatches) {
-            const kidHex = toHex32(m[1]);
-            const kHex = toHex32(m[2]);
-            if (kidHex && kHex) {
-                const entry = {
-                    kidHex,
-                    kHex,
-                    kidB64: Buffer.from(kidHex, 'hex').toString('base64url'),
-                    kB64: Buffer.from(kHex, 'hex').toString('base64url'),
-                };
-                byKidHex.set(kidHex, entry);
+            const kidB64 = toB64Url16(m[1]);
+            const kB64 = toB64Url16(m[2]);
+            if (kidB64 && kB64 && kidB64 !== ZERO_UUID_B64URL) {
+                const entry = { kidB64, kB64 };
+                byKidB64.set(kidB64, entry);
                 if (currentSlot) {
                     const arr = bySlot.get(currentSlot) || [];
-                    if (!arr.some(x => x.kidHex === kidHex)) arr.push(entry);
+                    if (!arr.some(x => x.kidB64 === kidB64)) arr.push(entry);
                     bySlot.set(currentSlot, arr);
                 }
             }
         }
     }
-    return { byKidHex, bySlot };
+    return { byKidB64, bySlot };
 }
 
 async function getPlaylistKeysCached() {
     const now = Date.now();
-    if ((now - abemaCache.playlistKeys.ts) < ABEMA_CACHE_TTL_MS && abemaCache.playlistKeys.byKidHex.size > 0) {
+    if ((now - abemaCache.playlistKeys.ts) < ABEMA_CACHE_TTL_MS && abemaCache.playlistKeys.byKidB64.size > 0) {
         return abemaCache.playlistKeys;
     }
     const res = await globalThis.fetch(ABEMA_PLAYLIST_URL, { headers: { 'User-Agent': USER_AGENT } });
@@ -202,9 +201,9 @@ async function extractKidsFromMpdUrl(mpdUrl) {
     const kids = new Set();
     for (const m of xml.matchAll(/default_KID=["']([^"']+)["']/gi)) {
         for (const tok of m[1].split(/\s+/)) {
-            const hex = toHex32(tok);
-            if (hex && hex !== '00000000000000000000000000000000') {
-                kids.add(hex);
+            const b64 = toB64Url16(tok);
+            if (b64 && b64 !== ZERO_UUID_B64URL) {
+                kids.add(b64);
             }
         }
     }
@@ -300,7 +299,7 @@ app.all('/api/rakuten/playlist.m3u', async (req, res) => {
     }
 });
 
-// Proxy Replay Abema (GET & HEAD)
+// Proxy Replay Abema (GET & HEAD) — konsisten base64url + selalu sertakan link slot
 app.all('/api/abema/replay.m3u', async (req, res) => {
     if (req.method !== 'GET' && req.method !== 'HEAD') {
         return res.status(405).json({ status: false, message: 'Method not allowed' });
@@ -338,10 +337,14 @@ app.all('/api/abema/replay.m3u', async (req, res) => {
         const nowSec = Math.floor(Date.now() / 1000);
         const isEnded = matched.end_at > 0 && nowSec >= matched.end_at;
         const mode = isEnded ? 'replay_archive' : 'chase_live';
+        const slotApiUrl = `${ABEMA_IO_API}/v1/media/slots/${encodeURIComponent(matched.slot_id)}`;
 
+        let dashSlot = '';
+        let dashChase = '';
         let mpdUrl = '';
+
         try {
-            const slotRes = await globalThis.fetch(`${ABEMA_IO_API}/v1/media/slots/${encodeURIComponent(matched.slot_id)}`, {
+            const slotRes = await globalThis.fetch(slotApiUrl, {
                 headers: {
                     'User-Agent': USER_AGENT,
                     'Origin': 'https://abema.tv',
@@ -351,26 +354,26 @@ app.all('/api/abema/replay.m3u', async (req, res) => {
             if (slotRes.ok) {
                 const slotJson = await slotRes.json();
                 const slotObj = slotJson?.slot || {};
-                const dashSlot = slotObj?.playback?.dash || '';
-                const dashChase = slotObj?.chasePlayback?.dash || '';
+                dashSlot = String(slotObj?.playback?.dash || '').trim();
+                dashChase = String(slotObj?.chasePlayback?.dash || '').trim();
                 mpdUrl = isEnded ? (dashSlot || dashChase) : (dashChase || dashSlot);
             }
         } catch (_) {}
 
-        const kidsHex = mpdUrl ? await extractKidsFromMpdUrl(mpdUrl) : [];
+        const kidsB64 = mpdUrl ? await extractKidsFromMpdUrl(mpdUrl) : [];
         const pairs = [];
 
         if (!isEnded) {
             const pl = await getPlaylistKeysCached();
-            for (const kidHex of kidsHex) {
-                const found = pl.byKidHex.get(kidHex);
-                if (found && !pairs.some(p => p.kidHex === found.kidHex)) {
+            for (const kid of kidsB64) {
+                const found = pl.byKidB64.get(kid);
+                if (found && !pairs.some(p => p.kidB64 === found.kidB64)) {
                     pairs.push(found);
                 }
             }
             if (pairs.length === 0 && pl.bySlot.has(matched.slot_id)) {
                 for (const entry of pl.bySlot.get(matched.slot_id)) {
-                    if (!pairs.some(p => p.kidHex === entry.kidHex)) {
+                    if (!pairs.some(p => p.kidB64 === entry.kidB64)) {
                         pairs.push(entry);
                     }
                 }
@@ -380,38 +383,35 @@ app.all('/api/abema/replay.m3u', async (req, res) => {
             const slotRec = bundle?.slots?.[matched.slot_id];
             const keysArr = Array.isArray(slotRec?.keys) ? slotRec.keys : [];
             for (const item of keysArr) {
-                const kidHex = toHex32(item?.kid);
-                const kHex = toHex32(item?.k);
-                if (kidHex && kHex) {
-                    if (kidsHex.length === 0 || kidsHex.includes(kidHex)) {
-                        if (!pairs.some(p => p.kidHex === kidHex)) {
-                            pairs.push({
-                                kidHex,
-                                kHex,
-                                kidB64: Buffer.from(kidHex, 'hex').toString('base64url'),
-                                kB64: Buffer.from(kHex, 'hex').toString('base64url'),
-                            });
+                const kidB64 = toB64Url16(item?.kid);
+                const kB64 = toB64Url16(item?.k);
+                if (kidB64 && kB64 && kidB64 !== ZERO_UUID_B64URL) {
+                    if (kidsB64.length === 0 || kidsB64.includes(kidB64)) {
+                        if (!pairs.some(p => p.kidB64 === kidB64)) {
+                            pairs.push({ kidB64, kB64 });
                         }
                     }
                 }
             }
         }
 
-        const keyPairsStr = pairs.map(p => `${p.kidHex}:${p.kHex}`).join(',');
+        const keyPairsStr = pairs.map(p => `${p.kidB64}:${p.kB64}`).join(',');
         const title = `Abema ${channel} (${matched.slot_id}) [${mode}]`;
+        const streamLink = mpdUrl || slotApiUrl;
 
         let m3u = '#EXTM3U\r\n';
         m3u += `#EXT-X-ABEMA-MODE:${mode}\r\n`;
         m3u += `#EXT-X-ABEMA-SLOT:${matched.slot_id}\r\n`;
+        m3u += `#EXT-X-ABEMA-SLOT-API:${slotApiUrl}\r\n`;
         m3u += `#EXT-X-ABEMA-END-UTC:${matched.end_at}\r\n`;
+        if (dashSlot) m3u += `#EXT-X-ABEMA-MPD-SLOT:${dashSlot}\r\n`;
+        if (dashChase) m3u += `#EXT-X-ABEMA-MPD-CHASE:${dashChase}\r\n`;
         if (keyPairsStr) {
             m3u += '#KODIPROP:inputstream.adaptive.license_type=clearkey\r\n';
             m3u += `#KODIPROP:inputstream.adaptive.license_key=${keyPairsStr}\r\n`;
         }
         m3u += `#EXTINF:-1,${title}\r\n`;
-        if (mpdUrl) {
-            m3u += `${mpdUrl}\r\n`;
-        }
+        m3u += `${streamLink}\r\n`;
 
         return res.status(200).send(m3u);
     } catch (err) {
