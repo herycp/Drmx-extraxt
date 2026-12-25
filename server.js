@@ -11,7 +11,7 @@ const PORT = process.env.PORT || 8000;
 app.set('trust proxy', 1);
 
 // Konfigurasi Target Domain Embed
-const TARGET_HOST = 'https://dunexali.ink';
+const TARGET_HOST = 'https://kavirexo.xyz';
 const FIXED_TOKEN = 'b8e7277e57d09b21cc66ab3e2977';
 const USER_AGENT = 'Mozilla/5.0 (Windows NT 10.0; Win64; x64) AppleWebKit/537.36 (KHTML, like Gecko) Chrome/126.0.0.0 Safari/537.36';
 
@@ -19,7 +19,7 @@ const USER_AGENT = 'Mozilla/5.0 (Windows NT 10.0; Win64; x64) AppleWebKit/537.36
 const RAKUTEN_REFERER = 'https://channel.rakuten.co.jp/';
 const EZDRM_PROXY_PREFIX = 'https://widevine-dash.ezdrm.com/proxy?pX=97B7F0&token=';
 
-// Konfigurasi Abema Replay Proxy
+// Konfigurasi Abema Replay & ClearKey Proxy
 const ABEMA_SCHEDULE_URL = 'https://raw.githubusercontent.com/herycp/epg-Abema/refs/heads/main/dist/epg/catchup_slots.json';
 const ABEMA_PLAYLIST_URL = 'https://raw.githubusercontent.com/herycp/Playlist-abema/refs/heads/main/playlist.m3u';
 const ABEMA_REPLAY_RAW_BASE = 'https://raw.githubusercontent.com/herycp/replay-abema/refs/heads/main';
@@ -95,19 +95,6 @@ function toB64Url16(val) {
     return s.replace(/\+/g, '-').replace(/\//g, '_').replace(/=+$/, '');
 }
 
-// Konversi base64url ke hex (untuk drm_legacy)
-function toHexFromB64Url(b64url) {
-    if (!b64url) return '';
-    try {
-        const b64 = b64url.replace(/-/g, '+').replace(/_/g, '/');
-        const padded = b64 + '='.repeat((4 - (b64.length % 4)) % 4);
-        const buf = Buffer.from(padded, 'base64');
-        return buf.toString('hex');
-    } catch (_) {
-        return '';
-    }
-}
-
 async function getAbemaScheduleCached() {
     const now = Date.now();
     if (abemaCache.schedule.data && (now - abemaCache.schedule.ts) < ABEMA_CACHE_TTL_MS) {
@@ -175,22 +162,37 @@ async function getReplayChannelBundleCached(channel) {
     return data;
 }
 
+// Pencocokan slot EPG: hindari off-by-one pada batas end_at (pakai < e untuk range)
 function matchSlotFromSchedule(scheduleDoc, channel, startSec) {
     const channelsObj = scheduleDoc?.channels || {};
     const rows = channelsObj[channel];
     if (!Array.isArray(rows) || rows.length === 0) return null;
 
+    // 1. Exact start match (toleransi 5 detik)
     for (const row of rows) {
         if (!Array.isArray(row) || row.length < 3) continue;
         const s = Number(row[0] || 0);
         const e = Number(row[1] || 0);
         const slotId = String(row[2] || '').trim();
         const programId = row[3] ? String(row[3]) : '';
-        if (slotId && startSec >= s && (e === 0 || startSec <= e)) {
-            return { start_at: s, end_at: e, slot_id: slotId, program_id: programId, match_type: 'exact_range' };
+        if (slotId && s > 0 && Math.abs(s - startSec) <= 5) {
+            return { start_at: s, end_at: e, slot_id: slotId, program_id: programId, match_type: 'exact_start' };
         }
     }
 
+    // 2. Strict range [s, e) agar batas akhir slot tidak menyedot slot berikutnya
+    for (const row of rows) {
+        if (!Array.isArray(row) || row.length < 3) continue;
+        const s = Number(row[0] || 0);
+        const e = Number(row[1] || 0);
+        const slotId = String(row[2] || '').trim();
+        const programId = row[3] ? String(row[3]) : '';
+        if (slotId && startSec >= s && (e === 0 || startSec < e)) {
+            return { start_at: s, end_at: e, slot_id: slotId, program_id: programId, match_type: 'strict_range' };
+        }
+    }
+
+    // 3. Fallback terdekat ke start_at
     let best = null;
     let bestDiff = Infinity;
     for (const row of rows) {
@@ -232,30 +234,7 @@ async function extractKidsFromMpdUrl(mpdUrl) {
     return [...kids];
 }
 
-// Menghitung durasi positif untuk #EXTINF
-function computeExtinfDuration(matched, startSec, nowSec, fallbackSec = 1800) {
-    const s = Number(matched?.start_at || 0);
-    const e = Number(matched?.end_at || 0);
-
-    if (s > 0 && e > s) {
-        if (nowSec > s && nowSec < e) {
-            return Math.max(1, nowSec - s);
-        }
-        return Math.max(1, e - s);
-    }
-
-    if (s > 0 && nowSec > s) {
-        return Math.max(1, nowSec - s);
-    }
-
-    if (Number.isFinite(startSec) && startSec > 0 && nowSec > startSec) {
-        return Math.max(1, nowSec - startSec);
-    }
-
-    return Math.max(1, fallbackSec);
-}
-
-// Helper terpusat resolve slot, MPD (chase vs slot), dan ClearKey
+// Helper terpusat resolve slot, MPD (chase vs slot), dan daftar ClearKey
 async function resolveAbemaReplayPayload(channel, startSec) {
     const scheduleDoc = await getAbemaScheduleCached();
     const matched = matchSlotFromSchedule(scheduleDoc, channel, startSec);
@@ -264,11 +243,9 @@ async function resolveAbemaReplayPayload(channel, startSec) {
     }
 
     const nowSec = Math.floor(Date.now() / 1000);
-    // end_at belum lewat => chase; end_at sudah lewat => slot
     const isEnded = matched.end_at > 0 && nowSec >= matched.end_at;
     const mode = isEnded ? 'replay_archive' : 'chase_live';
     const mpdType = isEnded ? 'slot' : 'chase';
-    const durationSec = computeExtinfDuration(matched, startSec, nowSec);
     const slotApiUrl = `${ABEMA_IO_API}/v1/media/slots/${encodeURIComponent(matched.slot_id)}`;
 
     const fallbackSlot = `${ABEMA_VOD_CDN_BASE}/slot/${encodeURIComponent(matched.slot_id)}/manifest.mpd`;
@@ -293,7 +270,6 @@ async function resolveAbemaReplayPayload(channel, startSec) {
         }
     } catch (_) {}
 
-    // Prioritas: sesuai status endAt (chase jika belum lewat, slot jika sudah lewat), lalu fallback pola CDN
     const mpdUrl = isEnded
         ? (dashSlot || fallbackSlot || dashChase || fallbackChase)
         : (dashChase || fallbackChase || dashSlot || fallbackSlot);
@@ -337,26 +313,19 @@ async function resolveAbemaReplayPayload(channel, startSec) {
         }
     }
 
-    const keyPairsStr = pairs.map(p => `${p.kidB64}:${p.kB64}`).join(',');
-    const title = `Abema ${channel} (${matched.slot_id}) [${mode}]`;
-
     return {
         matched,
         nowSec,
         isEnded,
         mode,
         mpdType,
-        durationSec,
         slotApiUrl,
         dashSlot,
         dashChase,
         fallbackSlot,
         fallbackChase,
         mpdUrl,
-        streamLink: mpdUrl,
         pairs,
-        keyPairsStr,
-        title,
     };
 }
 
@@ -370,10 +339,7 @@ app.get('/health', (req, res) => {
     });
 });
 
-// Endpoint khusus: HANYA mengembalikan MPD (URL saja / redirect / raw XML)
-// - default        => text/plain berisi URL MPD
-// - ?redirect=1    => 302 redirect ke URL MPD
-// - ?raw=1         => fetch dan kirim isi MPD (application/dash+xml)
+// Endpoint khusus MPD (chase / slot) tanpa wrapper M3U/OTV
 app.all('/api/abema/mpd', async (req, res) => {
     if (req.method !== 'GET' && req.method !== 'HEAD') {
         return res.status(405).json({ status: false, message: 'Method not allowed' });
@@ -404,7 +370,9 @@ app.all('/api/abema/mpd', async (req, res) => {
         res.setHeader('Cache-Control', 'no-cache, no-store, must-revalidate');
         res.setHeader('X-Abema-Slot', data.matched.slot_id);
         res.setHeader('X-Abema-Mode', data.mode);
-        res.setHeader('X-Abema-MPD-Type', data.mpdType); // chase | slot
+        res.setHeader('X-Abema-MPD-Type', data.mpdType);
+        res.setHeader('X-Abema-Match-Type', data.matched.match_type);
+        res.setHeader('X-Abema-Start-UTC', String(data.matched.start_at || 0));
         res.setHeader('X-Abema-End-UTC', String(data.matched.end_at || 0));
 
         if (wantRedirect) {
@@ -442,10 +410,11 @@ app.all('/api/abema/mpd', async (req, res) => {
     }
 });
 
-// Endpoint ClearKey License Server (cadangan)
+// Proxy ClearKey License Server: hanya mengembalikan KID/K yang direquest player
 app.all('/api/abema/clearkey/license', async (req, res) => {
     const channel = typeof req.query.channel === 'string' ? req.query.channel.trim() : '';
     const startSec = parseStartUtc(req.query.start);
+    const singleKidQuery = typeof req.query.kid === 'string' ? req.query.kid.trim() : '';
 
     res.setHeader('Content-Type', 'application/json; charset=utf-8');
     res.setHeader('Access-Control-Allow-Origin', '*');
@@ -477,7 +446,12 @@ app.all('/api/abema/clearkey/license', async (req, res) => {
         return res.status(404).json({ error: 'No keys found for this slot' });
     }
 
-    let requestedKids = [];
+    const requestedKids = [];
+    if (singleKidQuery) {
+        const norm = toB64Url16(singleKidQuery);
+        if (norm) requestedKids.push(norm);
+    }
+
     if (req.body) {
         let bodyJson = null;
         if (Buffer.isBuffer(req.body)) {
@@ -499,14 +473,22 @@ app.all('/api/abema/clearkey/license', async (req, res) => {
         }
 
         if (bodyJson && Array.isArray(bodyJson.kids)) {
-            requestedKids = bodyJson.kids.map(k => toB64Url16(k));
+            for (const k of bodyJson.kids) {
+                const norm = toB64Url16(k);
+                if (norm) requestedKids.push(norm);
+            }
         }
     }
 
+    const pairMap = new Map(pairs.map(p => [p.kidB64, p]));
     let selected = pairs;
+
     if (requestedKids.length > 0) {
-        const filtered = pairs.filter(p => requestedKids.includes(p.kidB64));
-        if (filtered.length > 0) selected = filtered;
+        const uniqueKids = [...new Set(requestedKids)];
+        selected = uniqueKids.map(k => pairMap.get(k)).filter(Boolean);
+        if (selected.length === 0) {
+            return res.status(404).json({ error: 'Requested KID not found in slot keys' });
+        }
     }
 
     return res.status(200).json({
@@ -584,149 +566,6 @@ app.all('/api/rakuten/playlist.m3u', async (req, res) => {
     } catch (error) {
         console.error(`${logPrefix} Gagal memproses playlist Rakuten: ${error.message}`);
         return res.status(502).json({ status: false, message: 'Gagal memproses playlist Rakuten', error: error.message });
-    }
-});
-
-// Proxy Replay Abema — format minimalis + durasi dihitung + chase/slot otomatis
-app.all('/api/abema/replay.m3u', async (req, res) => {
-    if (req.method !== 'GET' && req.method !== 'HEAD') {
-        return res.status(405).json({ status: false, message: 'Method not allowed' });
-    }
-
-    const channel = typeof req.query.channel === 'string' ? req.query.channel.trim() : '';
-    const startSec = parseStartUtc(req.query.start);
-
-    if (!channel || Number.isNaN(startSec) || startSec <= 0) {
-        return res.status(400).json({
-            status: false,
-            message: 'Parameter ?channel= dan ?start= (epoch UTC detik) wajib valid'
-        });
-    }
-
-    res.setHeader('Content-Type', 'application/vnd.apple.mpegurl; charset=utf-8');
-    res.setHeader('Content-Disposition', `inline; filename="${channel}_replay.m3u"`);
-    res.setHeader('Access-Control-Allow-Origin', '*');
-    res.setHeader('Cache-Control', 'no-cache, no-store, must-revalidate');
-
-    if (req.method === 'HEAD') {
-        return res.status(200).end();
-    }
-
-    try {
-        const data = await resolveAbemaReplayPayload(channel, startSec);
-        if (!data) {
-            return res.status(404).json({
-                status: false,
-                message: `Slot tidak ditemukan untuk channel=${channel} start=${startSec}`
-            });
-        }
-
-        let licenseKeyJson = '';
-        if (data.pairs && data.pairs.length > 0) {
-            const keyDoc = {
-                keys: data.pairs.map(p => ({
-                    kid: p.kidB64,
-                    k: p.kB64,
-                    kty: 'oct'
-                })),
-                type: 'temporary'
-            };
-            licenseKeyJson = JSON.stringify(keyDoc);
-        }
-
-        let m3u = '#EXTM3U\r\n';
-        m3u += `#EXTINF:${data.durationSec} tvg-id="${data.matched.slot_id}" group-title="Slot Extractor", ${data.title}\r\n`;
-        if (licenseKeyJson) {
-            m3u += '#KODIPROP:inputstream.adaptive.license_type=clearkey\r\n';
-            m3u += `#KODIPROP:inputstream.adaptive.license_key=${licenseKeyJson}\r\n`;
-        }
-        m3u += `${data.streamLink}\r\n`;
-
-        return res.status(200).send(m3u);
-    } catch (err) {
-        console.error('[ABEMA-REPLAY] Error:', err);
-        return res.status(502).json({
-            status: false,
-            message: 'Gagal memproses replay Abema',
-            error: err.message
-        });
-    }
-});
-
-// Eksperimen OTV Media Library JSON
-app.all('/api/abema/replay.otv', async (req, res) => {
-    if (req.method !== 'GET' && req.method !== 'HEAD') {
-        return res.status(405).json({ status: false, message: 'Method not allowed' });
-    }
-
-    const channel = typeof req.query.channel === 'string' ? req.query.channel.trim() : '';
-    const startSec = parseStartUtc(req.query.start);
-
-    if (!channel || Number.isNaN(startSec) || startSec <= 0) {
-        return res.status(400).json({
-            status: false,
-            message: 'Parameter ?channel= dan ?start= (epoch UTC detik) wajib valid'
-        });
-    }
-
-    res.setHeader('Content-Type', 'application/json; charset=utf-8');
-    res.setHeader('Content-Disposition', `inline; filename="${channel}_replay.otv"`);
-    res.setHeader('Access-Control-Allow-Origin', '*');
-    res.setHeader('Cache-Control', 'no-cache, no-store, must-revalidate');
-
-    if (req.method === 'HEAD') {
-        return res.status(200).end();
-    }
-
-    try {
-        const data = await resolveAbemaReplayPayload(channel, startSec);
-        if (!data) {
-            return res.status(404).json({
-                status: false,
-                message: `Slot tidak ditemukan untuk channel=${channel} start=${startSec}`
-            });
-        }
-
-        const drmKeysObj = Object.fromEntries(data.pairs.map(p => [p.kidB64, p.kB64]));
-
-        const otvDoc = {
-            version: 1,
-            type: 'media_library',
-            items: [
-                {
-                    id: `${channel}:${data.matched.slot_id}:${startSec}`,
-                    title: data.title,
-                    url: data.streamLink,
-                    duration: data.durationSec,
-                    start: data.matched.start_at || startSec,
-                    end: data.matched.end_at || (startSec + data.durationSec),
-                    group: 'Abema Replay',
-                    meta: {
-                        channel,
-                        slot_id: data.matched.slot_id,
-                        mode: data.mode,
-                        mpd_type: data.mpdType,
-                        slot_api: data.slotApiUrl,
-                        mpd_slot: data.dashSlot || data.fallbackSlot || null,
-                        mpd_chase: data.dashChase || data.fallbackChase || null,
-                    },
-                    drm: data.pairs.length > 0 ? {
-                        type: 'clearkey',
-                        keys: drmKeysObj,
-                        license_key: data.keyPairsStr,
-                    } : null,
-                }
-            ]
-        };
-
-        return res.status(200).json(otvDoc);
-    } catch (err) {
-        console.error('[ABEMA-REPLAY-OTV] Error:', err);
-        return res.status(502).json({
-            status: false,
-            message: 'Gagal memproses replay Abema OTV',
-            error: err.message
-        });
     }
 });
 
