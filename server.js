@@ -11,7 +11,7 @@ const PORT = process.env.PORT || 8000;
 app.set('trust proxy', 1);
 
 // Konfigurasi Target Domain Embed
-const TARGET_HOST = 'https://kavirexo.xyz';
+const TARGET_HOST = 'https://dunexali.ink';
 const FIXED_TOKEN = 'b8e7277e57d09b21cc66ab3e2977';
 const USER_AGENT = 'Mozilla/5.0 (Windows NT 10.0; Win64; x64) AppleWebKit/537.36 (KHTML, like Gecko) Chrome/126.0.0.0 Safari/537.36';
 
