@@ -215,6 +215,7 @@ async function extractKidsFromMpdUrl(mpdUrl) {
     return [...kids];
 }
 
+// Menghitung durasi positif untuk #EXTINF (wajib > 0 untuk replay/archive)
 function computeExtinfDuration(matched, startSec, nowSec, fallbackSec = 1800) {
     const s = Number(matched?.start_at || 0);
     const e = Number(matched?.end_at || 0);
@@ -485,7 +486,7 @@ app.all('/api/rakuten/playlist.m3u', async (req, res) => {
     }
 });
 
-// Proxy Replay Abema — format minimalis sesuai contoh extractor
+// Proxy Replay Abema — format minimalis + durasi dihitung (bukan -1)
 app.all('/api/abema/replay.m3u', async (req, res) => {
     if (req.method !== 'GET' && req.method !== 'HEAD') {
         return res.status(405).json({ status: false, message: 'Method not allowed' });
@@ -533,7 +534,8 @@ app.all('/api/abema/replay.m3u', async (req, res) => {
         }
 
         let m3u = '#EXTM3U\r\n';
-        m3u += `#EXTINF:-1 tvg-id="${data.matched.slot_id}" group-title="Slot Extractor", ${data.title}\r\n`;
+        // Durasi tetap dihitung (bukan -1) agar archive/catch-up tidak error
+        m3u += `#EXTINF:${data.durationSec} tvg-id="${data.matched.slot_id}" group-title="Slot Extractor", ${data.title}\r\n`;
         if (licenseKeyJson) {
             m3u += '#KODIPROP:inputstream.adaptive.license_type=clearkey\r\n';
             m3u += `#KODIPROP:inputstream.adaptive.license_key=${licenseKeyJson}\r\n`;
