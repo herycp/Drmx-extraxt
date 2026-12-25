@@ -42,7 +42,6 @@ class BoundedMap {
     get(key) {
         const val = this.map.get(key);
         if (val !== undefined) {
-            // Refresh LRU order
             this.map.delete(key);
             this.map.set(key, val);
         }
@@ -109,13 +108,24 @@ function isValidHttpUrl(rawUrl) {
 function parseStartUtc(raw) {
     if (raw === undefined || raw === null) return NaN;
     const s = String(raw).trim();
-    if (!s) return NaN;
+    if (!s || s.includes('{') || s.includes('}')) return NaN;
     if (/^\d+$/.test(s)) {
         const n = Number(s);
         return n > 1e12 ? Math.floor(n / 1000) : n;
     }
     const ms = Date.parse(s);
     return Number.isNaN(ms) ? NaN : Math.floor(ms / 1000);
+}
+
+function resolveStartWithFallback(rawStart, allowLiveFallback = true) {
+    const parsed = parseStartUtc(rawStart);
+    if (!Number.isNaN(parsed) && parsed > 0) {
+        return { startSec: parsed, fallbackUsed: false };
+    }
+    if (allowLiveFallback) {
+        return { startSec: Math.floor(Date.now() / 1000), fallbackUsed: true };
+    }
+    return { startSec: NaN, fallbackUsed: false };
 }
 
 function toB64Url16(val) {
@@ -209,7 +219,6 @@ function matchSlotFromSchedule(scheduleDoc, channel, startSec) {
     const rows = channelsObj[channel];
     if (!Array.isArray(rows) || rows.length === 0) return null;
 
-    // 1. Exact start match (toleransi 5 detik)
     for (const row of rows) {
         if (!Array.isArray(row) || row.length < 3) continue;
         const s = Number(row[0] || 0);
@@ -221,7 +230,6 @@ function matchSlotFromSchedule(scheduleDoc, channel, startSec) {
         }
     }
 
-    // 2. Strict range [s, e)
     for (const row of rows) {
         if (!Array.isArray(row) || row.length < 3) continue;
         const s = Number(row[0] || 0);
@@ -233,7 +241,6 @@ function matchSlotFromSchedule(scheduleDoc, channel, startSec) {
         }
     }
 
-    // 3. Fallback terdekat ke start_at
     let best = null;
     let bestDiff = Infinity;
     for (const row of rows) {
@@ -279,16 +286,55 @@ async function extractKidsFromMpdUrl(mpdUrl) {
     }
 }
 
-function appendBundleKeys(pairs, bundle, slotId, kidsB64) {
-    const slotRec = bundle?.slots?.[slotId];
-    const keysArr = Array.isArray(slotRec?.keys) ? slotRec.keys : [];
-    for (const item of keysArr) {
-        const kidB64 = toB64Url16(item?.kid);
-        const kB64 = toB64Url16(item?.k);
+function extractKeyEntriesFromSlotRecord(slotRec) {
+    if (!slotRec || typeof slotRec !== 'object') return [];
+    const rawList = Array.isArray(slotRec.keys)
+        ? slotRec.keys
+        : Array.isArray(slotRec.clearkeys)
+            ? slotRec.clearkeys
+            : [];
+    const out = [];
+    for (const item of rawList) {
+        if (!item || typeof item !== 'object') continue;
+        const kidB64 = toB64Url16(item.kid ?? item.kidHex ?? item.keyId);
+        const kB64 = toB64Url16(item.k ?? item.key ?? item.clearKey);
         if (kidB64 && kB64 && kidB64 !== ZERO_UUID_B64URL) {
-            if (kidsB64.length === 0 || kidsB64.includes(kidB64)) {
-                if (!pairs.some(p => p.kidB64 === kidB64)) {
-                    pairs.push({ kidB64, kB64 });
+            out.push({ kidB64, kB64 });
+        }
+    }
+    return out;
+}
+
+function appendBundleKeys(pairs, bundle, matched, kidsB64) {
+    const slotsObj = bundle?.slots && typeof bundle.slots === 'object' ? bundle.slots : {};
+    const candidates = [];
+
+    if (matched?.slot_id && slotsObj[matched.slot_id]) {
+        candidates.push(slotsObj[matched.slot_id]);
+    }
+    if (candidates.length === 0 && matched?.slot_id) {
+        const targetLower = String(matched.slot_id).toLowerCase();
+        for (const [k, v] of Object.entries(slotsObj)) {
+            if (String(k).toLowerCase() === targetLower) {
+                candidates.push(v);
+                break;
+            }
+        }
+    }
+    if (candidates.length === 0 && matched?.program_id) {
+        for (const v of Object.values(slotsObj)) {
+            if (v && String(v.program_id || v.programId || '') === String(matched.program_id)) {
+                candidates.push(v);
+            }
+        }
+    }
+
+    for (const slotRec of candidates) {
+        const entries = extractKeyEntriesFromSlotRecord(slotRec);
+        for (const entry of entries) {
+            if (kidsB64.length === 0 || kidsB64.includes(entry.kidB64)) {
+                if (!pairs.some(p => p.kidB64 === entry.kidB64)) {
+                    pairs.push(entry);
                 }
             }
         }
@@ -334,6 +380,7 @@ async function resolveAbemaReplayPayload(channel, startSec) {
 
     const kidsB64 = mpdUrl ? await extractKidsFromMpdUrl(mpdUrl) : [];
     const pairs = [];
+    let keySource = 'none';
 
     if (!isEnded) {
         try {
@@ -344,25 +391,24 @@ async function resolveAbemaReplayPayload(channel, startSec) {
                     pairs.push(found);
                 }
             }
+            if (pairs.length > 0) keySource = 'playlist-kid';
             if (pairs.length === 0 && pl.bySlot.has(matched.slot_id)) {
                 for (const entry of pl.bySlot.get(matched.slot_id)) {
                     if (!pairs.some(p => p.kidB64 === entry.kidB64)) {
                         pairs.push(entry);
                     }
                 }
+                if (pairs.length > 0) keySource = 'playlist-slot';
             }
         } catch (err) {
             console.warn('[ABEMA-CHASE] Gagal ambil playlist keys:', err.message);
         }
+    }
 
-        // Fallback ke bundle replay jika playlist.m3u belum punya key chase
-        if (pairs.length === 0) {
-            const bundle = await getReplayChannelBundleCached(channel);
-            appendBundleKeys(pairs, bundle, matched.slot_id, kidsB64);
-        }
-    } else {
+    if (pairs.length === 0) {
         const bundle = await getReplayChannelBundleCached(channel);
-        appendBundleKeys(pairs, bundle, matched.slot_id, kidsB64);
+        appendBundleKeys(pairs, bundle, matched, kidsB64);
+        if (pairs.length > 0) keySource = 'bundle-fallback';
     }
 
     return {
@@ -378,10 +424,10 @@ async function resolveAbemaReplayPayload(channel, startSec) {
         fallbackChase,
         mpdUrl,
         pairs,
+        keySource,
     };
 }
 
-// Health Check
 app.get('/health', (req, res) => {
     res.status(200).json({
         status: 'ok',
@@ -391,21 +437,20 @@ app.get('/health', (req, res) => {
     });
 });
 
-// Endpoint MPD (chase / slot)
 app.all('/api/abema/mpd', async (req, res) => {
     if (req.method !== 'GET' && req.method !== 'HEAD') {
         return res.status(405).json({ status: false, message: 'Method not allowed' });
     }
 
     const channel = typeof req.query.channel === 'string' ? req.query.channel.trim() : '';
-    const startSec = parseStartUtc(req.query.start);
+    const { startSec } = resolveStartWithFallback(req.query.start, true);
     const wantRedirect = String(req.query.redirect || '') === '1';
     const wantRaw = String(req.query.raw || '') === '1';
 
     if (!channel || Number.isNaN(startSec) || startSec <= 0) {
         return res.status(400).json({
             status: false,
-            message: 'Parameter ?channel= dan ?start= (epoch UTC detik) wajib valid'
+            message: 'Parameter ?channel= wajib valid'
         });
     }
 
@@ -462,37 +507,41 @@ app.all('/api/abema/mpd', async (req, res) => {
     }
 });
 
-// Proxy ClearKey License Server
 app.all('/api/abema/clearkey/license', async (req, res) => {
     const channel = typeof req.query.channel === 'string' ? req.query.channel.trim() : '';
-    const startSec = parseStartUtc(req.query.start);
     const singleKidQuery = typeof req.query.kid === 'string' ? req.query.kid.trim() : '';
 
     res.setHeader('Content-Type', 'application/json; charset=utf-8');
     res.setHeader('Access-Control-Allow-Origin', '*');
     res.setHeader('Cache-Control', 'no-cache, no-store, must-revalidate');
 
-    if (!channel || Number.isNaN(startSec) || startSec <= 0) {
-        return res.status(400).json({ error: 'Parameter channel dan start wajib valid' });
+    if (!channel) {
+        return res.status(400).json({ error: 'Parameter channel wajib diisi' });
     }
 
+    const { startSec, fallbackUsed } = resolveStartWithFallback(req.query.start, true);
     const cacheKey = `${channel}:${startSec}`;
     const cached = abemaLicenseCache.get(cacheKey);
     let pairs = null;
     let isEndedMode = false;
+    let resolvedSlotId = '';
 
     if (cached && (Date.now() - cached.ts) < cached.ttlMs && cached.pairs.length > 0) {
         pairs = cached.pairs;
         isEndedMode = cached.isEnded;
+        resolvedSlotId = cached.slotId || '';
     } else {
         try {
             const data = await resolveAbemaReplayPayload(channel, startSec);
             if (data) {
                 isEndedMode = data.isEnded;
+                resolvedSlotId = data.matched.slot_id;
                 pairs = Array.isArray(data.pairs) ? data.pairs : [];
                 if (pairs.length > 0) {
                     const ttlMs = data.isEnded ? ABEMA_LICENSE_REPLAY_TTL_MS : ABEMA_LICENSE_CHASE_TTL_MS;
-                    abemaLicenseCache.set(cacheKey, { ts: Date.now(), ttlMs, isEnded: data.isEnded, pairs });
+                    const entry = { ts: Date.now(), ttlMs, isEnded: data.isEnded, slotId: resolvedSlotId, pairs };
+                    abemaLicenseCache.set(cacheKey, entry);
+                    abemaLicenseCache.set(`${channel}:slot:${resolvedSlotId}`, entry);
                 }
             }
         } catch (e) {
@@ -549,18 +598,24 @@ app.all('/api/abema/clearkey/license', async (req, res) => {
         }
     }
 
+    if (fallbackUsed) {
+        res.setHeader('X-Abema-Start-Fallback', 'now');
+    }
+    if (resolvedSlotId) {
+        res.setHeader('X-Abema-Slot', resolvedSlotId);
+    }
+
     return res.status(200).json({
         keys: selected.map(p => ({ kty: 'oct', kid: p.kidB64, k: p.kB64 })),
         type: isEndedMode ? 'persistent' : 'temporary'
     });
 });
 
-// Helper metadata/debug untuk player (OTT Navigator / Media3)
 app.get('/api/abema/meta', async (req, res) => {
     const channel = typeof req.query.channel === 'string' ? req.query.channel.trim() : '';
-    const startSec = parseStartUtc(req.query.start);
+    const { startSec, fallbackUsed } = resolveStartWithFallback(req.query.start, true);
     if (!channel || Number.isNaN(startSec) || startSec <= 0) {
-        return res.status(400).json({ status: false, message: 'Parameter ?channel= dan ?start= wajib valid' });
+        return res.status(400).json({ status: false, message: 'Parameter ?channel= wajib valid' });
     }
     try {
         const data = await resolveAbemaReplayPayload(channel, startSec);
@@ -570,8 +625,10 @@ app.get('/api/abema/meta', async (req, res) => {
         return res.json({
             status: true,
             channel,
+            start_fallback_used: fallbackUsed,
             mode: data.mode,
             mpd_type: data.mpdType,
+            key_source: data.keySource,
             slot: data.matched,
             mpd_url: data.mpdUrl,
             drm: {
@@ -585,7 +642,6 @@ app.get('/api/abema/meta', async (req, res) => {
     }
 });
 
-// Proxy Playlist Rakuten
 app.all('/api/rakuten/playlist.m3u', async (req, res) => {
     if (req.method !== 'GET' && req.method !== 'HEAD') {
         return res.status(405).json({ status: false, message: 'Method not allowed' });
@@ -599,7 +655,6 @@ app.all('/api/rakuten/playlist.m3u', async (req, res) => {
     const widevineToken = typeof req.query.token === 'string' ? req.query.token.trim() : '';
 
     if (!isValidHttpUrl(streamUrl)) {
-        console.warn(`${logPrefix} URL stream tidak valid: ${streamUrl}`);
         return res.status(400).json({ status: false, message: 'Parameter ?stream= wajib berupa URL http/https yang valid' });
     }
 
@@ -615,9 +670,7 @@ app.all('/api/rakuten/playlist.m3u', async (req, res) => {
     res.setHeader('Access-Control-Allow-Origin', '*');
     res.setHeader('Cache-Control', 'no-cache, no-store, must-revalidate');
 
-    if (req.method === 'HEAD') {
-        return res.status(200).end();
-    }
+    if (req.method === 'HEAD') return res.status(200).end();
 
     try {
         let resolvedStreamUrl = streamUrl;
@@ -659,7 +712,6 @@ app.all('/api/rakuten/playlist.m3u', async (req, res) => {
 
 app.get('/api/playlist', async (req, res) => {
     const shortCode = typeof req.query.id === 'string' ? req.query.id.trim() : '';
-
     const requestId = Math.random().toString(36).substring(2, 8).toUpperCase();
     const logPrefix = `[REQ-${requestId}]`;
 
