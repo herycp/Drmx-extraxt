@@ -34,7 +34,6 @@ const abemaCache = {
     replayChannels: new Map(),
 };
 
-// Cache untuk endpoint ClearKey License Server
 const abemaLicenseCache = new Map();
 
 app.use(cors());
@@ -42,7 +41,6 @@ app.use(express.json({ type: ['application/json', 'application/*+json'], limit: 
 app.use(express.text({ type: ['text/plain'], limit: '1mb' }));
 app.use(express.raw({ type: ['application/octet-stream'], limit: '1mb' }));
 
-// Helper: Mengubah URL relatif di dalam file M3U8 menjadi URL absolut
 function convertM3u8ToAbsolute(m3u8Text, baseUrlStr) {
     const baseUrl = new URL(baseUrlStr);
     return m3u8Text.split('\n').map(line => {
@@ -56,7 +54,6 @@ function convertM3u8ToAbsolute(m3u8Text, baseUrlStr) {
     }).join('\n');
 }
 
-// Helper: Validasi URL http/https agar aman dari SSRF/skema berbahaya
 function isValidHttpUrl(rawUrl) {
     if (!rawUrl || typeof rawUrl !== 'string') return false;
     try {
@@ -79,7 +76,6 @@ function parseStartUtc(raw) {
     return Number.isNaN(ms) ? NaN : Math.floor(ms / 1000);
 }
 
-// Normalisasi KID / K ke base64url tanpa padding (menerima hex 32-char atau base64/base64url)
 function toB64Url16(val) {
     if (!val) return '';
     const s = String(val).trim();
@@ -219,7 +215,6 @@ async function extractKidsFromMpdUrl(mpdUrl) {
     return [...kids];
 }
 
-// Menghitung durasi positif untuk #EXTINF agar lolos regex parser OTT Navigator
 function computeExtinfDuration(matched, startSec, nowSec, fallbackSec = 1800) {
     const s = Number(matched?.start_at || 0);
     const e = Number(matched?.end_at || 0);
@@ -242,7 +237,6 @@ function computeExtinfDuration(matched, startSec, nowSec, fallbackSec = 1800) {
     return Math.max(1, fallbackSec);
 }
 
-// Helper terpusat untuk meresolve data slot, MPD, dan pasangan ClearKey Abema
 async function resolveAbemaReplayPayload(channel, startSec) {
     const scheduleDoc = await getAbemaScheduleCached();
     const matched = matchSlotFromSchedule(scheduleDoc, channel, startSec);
@@ -337,7 +331,6 @@ async function resolveAbemaReplayPayload(channel, startSec) {
     };
 }
 
-// Health Check Endpoint
 app.get('/health', (req, res) => {
     res.status(200).json({
         status: 'ok',
@@ -347,7 +340,7 @@ app.get('/health', (req, res) => {
     });
 });
 
-// Endpoint ClearKey License Server untuk Abema (mendukung multi-key W3C ClearKey)
+// Endpoint ClearKey License Server (opsional, cadangan)
 app.all('/api/abema/clearkey/license', async (req, res) => {
     const channel = typeof req.query.channel === 'string' ? req.query.channel.trim() : '';
     const startSec = parseStartUtc(req.query.start);
@@ -382,7 +375,6 @@ app.all('/api/abema/clearkey/license', async (req, res) => {
         return res.status(404).json({ error: 'No keys found for this slot' });
     }
 
-    // Ambil KID yang diminta oleh ExoPlayer/OTT Navigator (JSON, text, atau raw 16-byte UUID)
     let requestedKids = [];
     if (req.body) {
         let bodyJson = null;
@@ -415,19 +407,13 @@ app.all('/api/abema/clearkey/license', async (req, res) => {
         if (filtered.length > 0) selected = filtered;
     }
 
-    const responseDoc = {
-        keys: selected.map(p => ({
-            kty: 'oct',
-            kid: p.kidB64,
-            k: p.kB64
-        })),
+    return res.status(200).json({
+        keys: selected.map(p => ({ kty: 'oct', kid: p.kidB64, k: p.kB64 })),
         type: 'temporary'
-    };
-
-    return res.status(200).json(responseDoc);
+    });
 });
 
-// Proxy Playlist Rakuten (GET & HEAD)
+// Proxy Playlist Rakuten
 app.all('/api/rakuten/playlist.m3u', async (req, res) => {
     if (req.method !== 'GET' && req.method !== 'HEAD') {
         return res.status(405).json({ status: false, message: 'Method not allowed' });
@@ -442,10 +428,7 @@ app.all('/api/rakuten/playlist.m3u', async (req, res) => {
 
     if (!isValidHttpUrl(streamUrl)) {
         console.warn(`${logPrefix} URL stream tidak valid: ${streamUrl}`);
-        return res.status(400).json({
-            status: false,
-            message: 'Parameter ?stream= wajib berupa URL http/https yang valid'
-        });
+        return res.status(400).json({ status: false, message: 'Parameter ?stream= wajib berupa URL http/https yang valid' });
     }
 
     let licenseUrl = '';
@@ -498,15 +481,11 @@ app.all('/api/rakuten/playlist.m3u', async (req, res) => {
         return res.status(200).send(m3uContent);
     } catch (error) {
         console.error(`${logPrefix} Gagal memproses playlist Rakuten: ${error.message}`);
-        return res.status(502).json({
-            status: false,
-            message: 'Gagal memproses playlist Rakuten',
-            error: error.message
-        });
+        return res.status(502).json({ status: false, message: 'Gagal memproses playlist Rakuten', error: error.message });
     }
 });
 
-// Proxy Replay Abema (GET & HEAD) — DASH + ClearKey License URL
+// Proxy Replay Abema — format minimalis sesuai contoh extractor
 app.all('/api/abema/replay.m3u', async (req, res) => {
     if (req.method !== 'GET' && req.method !== 'HEAD') {
         return res.status(405).json({ status: false, message: 'Method not allowed' });
@@ -540,33 +519,25 @@ app.all('/api/abema/replay.m3u', async (req, res) => {
             });
         }
 
-        const baseUrl = process.env.BASE_URL || `${req.protocol}://${req.get('host')}`;
-        const licenseUrl = `${baseUrl}/api/abema/clearkey/license?channel=${encodeURIComponent(channel)}&start=${startSec}`;
-
+        let licenseKeyJson = '';
         if (data.pairs && data.pairs.length > 0) {
-            abemaLicenseCache.set(`${channel}:${startSec}`, { ts: Date.now(), pairs: data.pairs });
+            const keyDoc = {
+                keys: data.pairs.map(p => ({
+                    kid: p.kidB64,
+                    k: p.kB64,
+                    kty: 'oct'
+                })),
+                type: 'temporary'
+            };
+            licenseKeyJson = JSON.stringify(keyDoc);
         }
 
         let m3u = '#EXTM3U\r\n';
-        m3u += `#EXT-X-ABEMA-MODE:${data.mode}\r\n`;
-        m3u += `#EXT-X-ABEMA-SLOT:${data.matched.slot_id}\r\n`;
-        m3u += `#EXT-X-ABEMA-SLOT-API:${data.slotApiUrl}\r\n`;
-        m3u += `#EXT-X-ABEMA-END-UTC:${data.matched.end_at}\r\n`;
-        m3u += `#EXT-X-ABEMA-DURATION:${data.durationSec}\r\n`;
-        if (data.dashSlot) m3u += `#EXT-X-ABEMA-MPD-SLOT:${data.dashSlot}\r\n`;
-        if (data.dashChase) m3u += `#EXT-X-ABEMA-MPD-CHASE:${data.dashChase}\r\n`;
-
-        m3u += '#KODIPROP:inputstream=inputstream.adaptive\r\n';
-        m3u += '#KODIPROP:inputstream.adaptive.manifest_type=dash\r\n';
-        m3u += '#KODIPROP:mimetype=application/dash+xml\r\n';
-        m3u += '#KODIPROP:inputstream.adaptive.stream_headers=Referer=https://abema.tv/&Origin=https://abema.tv\r\n';
-
-        if (data.pairs && data.pairs.length > 0) {
-            m3u += '#KODIPROP:inputstream.adaptive.license_type=org.w3.clearkey\r\n';
-            m3u += `#KODIPROP:inputstream.adaptive.license_key=${licenseUrl}\r\n`;
+        m3u += `#EXTINF:-1 tvg-id="${data.matched.slot_id}" group-title="Slot Extractor", ${data.title}\r\n`;
+        if (licenseKeyJson) {
+            m3u += '#KODIPROP:inputstream.adaptive.license_type=clearkey\r\n';
+            m3u += `#KODIPROP:inputstream.adaptive.license_key=${licenseKeyJson}\r\n`;
         }
-
-        m3u += `#EXTINF:${data.durationSec},${data.title}\r\n`;
         m3u += `${data.streamLink}\r\n`;
 
         return res.status(200).send(m3u);
@@ -580,7 +551,7 @@ app.all('/api/abema/replay.m3u', async (req, res) => {
     }
 });
 
-// Eksperimen OTV Media Library JSON untuk replay Abema (GET & HEAD)
+// Eksperimen OTV Media Library JSON
 app.all('/api/abema/replay.otv', async (req, res) => {
     if (req.method !== 'GET' && req.method !== 'HEAD') {
         return res.status(405).json({ status: false, message: 'Method not allowed' });
@@ -612,10 +583,6 @@ app.all('/api/abema/replay.otv', async (req, res) => {
                 status: false,
                 message: `Slot tidak ditemukan untuk channel=${channel} start=${startSec}`
             });
-        }
-
-        if (data.pairs && data.pairs.length > 0) {
-            abemaLicenseCache.set(`${channel}:${startSec}`, { ts: Date.now(), pairs: data.pairs });
         }
 
         const drmKeysObj = Object.fromEntries(data.pairs.map(p => [p.kidB64, p.kB64]));
