@@ -36,6 +36,11 @@ const MAX_REPLAY_CHANNELS_CACHE = 200;
 const MAX_LICENSE_CACHE = 1000;
 const ZERO_UUID_B64URL = 'AAAAAAAAAAAAAAAAAAAAAA';
 
+const METADATA_KEYS = new Set([
+    'channel_id', 'channel', 'tvg_id', 'tvg-id', 'name', 'title',
+    'updated_at', 'updated_at_utc', 'created_at', 'type', 'schema', 'version'
+]);
+
 class BoundedMap {
     constructor(maxSize = 500) {
         this.maxSize = maxSize;
@@ -132,19 +137,31 @@ function resolveStartWithFallback(rawStart, allowLiveFallback = true) {
     return { startSec: NaN, fallbackUsed: false };
 }
 
-function toB64Url16(val) {
-    if (!val) return '';
-    const s = String(val).trim();
+function toStrictB64Url16(val) {
+    if (!val || typeof val !== 'string') return '';
+    const s = val.trim();
+    if (!s) return '';
+
     const hexCandidate = s.replace(/-/g, '').toLowerCase();
     if (/^[0-9a-f]{32}$/.test(hexCandidate)) {
         return Buffer.from(hexCandidate, 'hex').toString('base64url');
     }
-    const b64 = s.replace(/-/g, '+').replace(/_/g, '/') + '='.repeat((4 - (s.length % 4)) % 4);
+
+    if (!/^[A-Za-z0-9+/_-]+=*$/.test(s)) return '';
+    const normalized = s.replace(/-/g, '+').replace(/_/g, '/');
+    const padded = normalized + '='.repeat((4 - (normalized.length % 4)) % 4);
     try {
-        const buf = Buffer.from(b64, 'base64');
-        if (buf.length === 16) return buf.toString('base64url');
-    } catch (_) {}
-    return s.replace(/\+/g, '-').replace(/\//g, '_').replace(/=+$/, '');
+        const buf = Buffer.from(padded, 'base64');
+        if (buf.length !== 16) return '';
+        const b64url = buf.toString('base64url');
+        return /^[A-Za-z0-9_-]{22}$/.test(b64url) ? b64url : '';
+    } catch (_) {
+        return '';
+    }
+}
+
+function toB64Url16(val) {
+    return toStrictB64Url16(val);
 }
 
 function isSafeChannelSlug(channel) {
@@ -156,8 +173,8 @@ function normalizeChannelJsonToJwk(rawJson) {
     const seen = new Set();
 
     const pushEntry = (kidRaw, kRaw) => {
-        const kid = toB64Url16(kidRaw);
-        const k = toB64Url16(kRaw);
+        const kid = toStrictB64Url16(kidRaw);
+        const k = toStrictB64Url16(kRaw);
         if (!kid || !k || kid === ZERO_UUID_B64URL) return;
         if (seen.has(kid)) return;
         seen.add(kid);
@@ -169,8 +186,8 @@ function normalizeChannelJsonToJwk(rawJson) {
         for (const item of arr) {
             if (!item || typeof item !== 'object') continue;
             pushEntry(
-                item.kid ?? item.kidHex ?? item.keyId,
-                item.k ?? item.key ?? item.clearKey
+                item.kid ?? item.kidHex ?? item.keyId ?? item.kid_hex,
+                item.k ?? item.key ?? item.clearKey ?? item.key_hex
             );
         }
     };
@@ -183,8 +200,19 @@ function normalizeChannelJsonToJwk(rawJson) {
     if (rawJson && typeof rawJson === 'object') {
         if (Array.isArray(rawJson.keys)) consumeArray(rawJson.keys);
         if (Array.isArray(rawJson.clearkeys)) consumeArray(rawJson.clearkeys);
+        if (Array.isArray(rawJson.entries)) consumeArray(rawJson.entries);
+
+        if (rawJson.slots && typeof rawJson.slots === 'object') {
+            for (const slotVal of Object.values(rawJson.slots)) {
+                if (!slotVal || typeof slotVal !== 'object') continue;
+                consumeArray(slotVal.keys);
+                consumeArray(slotVal.clearkeys);
+            }
+        }
+
         if (out.length === 0) {
             for (const [kId, kVal] of Object.entries(rawJson)) {
+                if (METADATA_KEYS.has(String(kId).toLowerCase())) continue;
                 if (typeof kVal === 'string') {
                     pushEntry(kId, kVal);
                 }
@@ -239,7 +267,7 @@ function extractRequestedKidsFromReq(req) {
     const kids = [];
     const singleKidQuery = typeof req.query.kid === 'string' ? req.query.kid.trim() : '';
     if (singleKidQuery) {
-        const norm = toB64Url16(singleKidQuery);
+        const norm = toStrictB64Url16(singleKidQuery);
         if (norm) kids.push(norm);
     }
 
@@ -265,7 +293,7 @@ function extractRequestedKidsFromReq(req) {
 
         if (bodyJson && Array.isArray(bodyJson.kids)) {
             for (const k of bodyJson.kids) {
-                const norm = toB64Url16(k);
+                const norm = toStrictB64Url16(k);
                 if (norm) kids.push(norm);
             }
         }
@@ -298,8 +326,8 @@ function parseClearKeyPairsFromM3u(m3uText) {
 
         const kvMatches = [...line.matchAll(/([0-9a-fA-F-]{32,36}|[A-Za-z0-9_-]{20,26}=*):([0-9a-fA-F]{32}|[A-Za-z0-9_-]{20,26}=*)/g)];
         for (const m of kvMatches) {
-            const kidB64 = toB64Url16(m[1]);
-            const kB64 = toB64Url16(m[2]);
+            const kidB64 = toStrictB64Url16(m[1]);
+            const kB64 = toStrictB64Url16(m[2]);
             if (kidB64 && kB64 && kidB64 !== ZERO_UUID_B64URL) {
                 const entry = { kidB64, kB64 };
                 byKidB64.set(kidB64, entry);
@@ -405,7 +433,7 @@ async function extractKidsFromMpdUrl(mpdUrl) {
         const kids = new Set();
         for (const m of xml.matchAll(/default_KID=["']([^"']+)["']/gi)) {
             for (const tok of m[1].split(/\s+/)) {
-                const b64 = toB64Url16(tok);
+                const b64 = toStrictB64Url16(tok);
                 if (b64 && b64 !== ZERO_UUID_B64URL) {
                     kids.add(b64);
                 }
@@ -427,8 +455,8 @@ function extractKeyEntriesFromSlotRecord(slotRec) {
     const out = [];
     for (const item of rawList) {
         if (!item || typeof item !== 'object') continue;
-        const kidB64 = toB64Url16(item.kid ?? item.kidHex ?? item.keyId);
-        const kB64 = toB64Url16(item.k ?? item.key ?? item.clearKey);
+        const kidB64 = toStrictB64Url16(item.kid ?? item.kidHex ?? item.keyId);
+        const kB64 = toStrictB64Url16(item.k ?? item.key ?? item.clearKey);
         if (kidB64 && kB64 && kidB64 !== ZERO_UUID_B64URL) {
             out.push({ kidB64, kB64 });
         }
