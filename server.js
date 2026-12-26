@@ -1022,16 +1022,16 @@ app.all('/api/rakuten/catchup', async (req, res) => {
             });
         }
 
-        const baseUrl = `${req.protocol}://${req.get('host')}`;
-        const redirectTarget = vodInfo.widevineToken
-            ? `${baseUrl}/api/rakuten/playlist.m3u?stream=${encodeURIComponent(vodInfo.vodUrl)}&token=${encodeURIComponent(vodInfo.widevineToken)}`
-            : vodInfo.vodUrl;
+        // Semua tipe stream (DRM maupun non-DRM) langsung redirect ke VOD URL yang ditemukan
+        const redirectTarget = vodInfo.vodUrl;
 
         res.setHeader('Access-Control-Allow-Origin', '*');
         res.setHeader('Cache-Control', 'no-cache, no-store, must-revalidate');
         res.setHeader('X-Rakuten-Channel-Id', channelId);
         res.setHeader('X-Rakuten-Episode-Id', episodeId);
         res.setHeader('X-Rakuten-Match-Type', matched.matchType);
+        res.setHeader('X-Rakuten-VOD-URL', vodInfo.vodUrl);
+        res.setHeader('X-Rakuten-DRM', vodInfo.widevineToken ? 'widevine' : 'none');
 
         if (req.method === 'HEAD') {
             return res.status(302).setHeader('Location', redirectTarget).end();
