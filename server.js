@@ -11,7 +11,7 @@ const PORT = Number(process.env.PORT || 8000);
 app.set('trust proxy', 1);
 
 // Konfigurasi Target Domain Embed (bisa di-override via env)
-const TARGET_HOST = process.env.TARGET_HOST || 'https://kavirexo.xyz';
+const TARGET_HOST = process.env.TARGET_HOST || 'https://dunexali.ink';
 const FIXED_TOKEN = process.env.FIXED_TOKEN || 'b8e7277e57d09b21cc66ab3e2977';
 const USER_AGENT = process.env.USER_AGENT || 'Mozilla/5.0 (Windows NT 10.0; Win64; x64) AppleWebKit/537.36 (KHTML, like Gecko) Chrome/126.0.0.0 Safari/537.36';
 const UPSTREAM_TIMEOUT_MS = Number(process.env.UPSTREAM_TIMEOUT_MS || 12000);
