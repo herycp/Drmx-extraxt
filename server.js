@@ -168,6 +168,21 @@ function isSafeChannelSlug(channel) {
     return typeof channel === 'string' && /^[A-Za-z0-9._-]{1,100}$/.test(channel.trim());
 }
 
+function consumeKeyMap(mapObj, pushEntry) {
+    if (!mapObj || typeof mapObj !== 'object' || Array.isArray(mapObj)) return;
+    for (const [kidRaw, kRaw] of Object.entries(mapObj)) {
+        if (METADATA_KEYS.has(String(kidRaw).toLowerCase())) continue;
+        if (typeof kRaw === 'string') {
+            pushEntry(kidRaw, kRaw);
+        } else if (kRaw && typeof kRaw === 'object') {
+            pushEntry(
+                kRaw.kid ?? kRaw.kidHex ?? kRaw.keyId ?? kidRaw,
+                kRaw.k ?? kRaw.key ?? kRaw.clearKey ?? kRaw.key_hex
+            );
+        }
+    }
+}
+
 function normalizeChannelJsonToJwk(rawJson) {
     const out = [];
     const seen = new Set();
@@ -198,25 +213,33 @@ function normalizeChannelJsonToJwk(rawJson) {
     }
 
     if (rawJson && typeof rawJson === 'object') {
-        if (Array.isArray(rawJson.keys)) consumeArray(rawJson.keys);
-        if (Array.isArray(rawJson.clearkeys)) consumeArray(rawJson.clearkeys);
-        if (Array.isArray(rawJson.entries)) consumeArray(rawJson.entries);
+        // 1. Paling lengkap: kid_index (slot + program + live)
+        consumeKeyMap(rawJson.kid_index, pushEntry);
 
-        if (rawJson.slots && typeof rawJson.slots === 'object') {
-            for (const slotVal of Object.values(rawJson.slots)) {
-                if (!slotVal || typeof slotVal !== 'object') continue;
-                consumeArray(slotVal.keys);
-                consumeArray(slotVal.clearkeys);
+        // 2. Koleksi array jika ada
+        consumeArray(rawJson.keys);
+        consumeArray(rawJson.clearkeys);
+        consumeArray(rawJson.entries);
+
+        // 3. Bagian terstruktur (slots / programs / live) bila ada
+        for (const sectionKey of ['slots', 'programs', 'live']) {
+            const section = rawJson[sectionKey];
+            if (!section || typeof section !== 'object') continue;
+            if (Array.isArray(section)) {
+                consumeArray(section);
+                continue;
+            }
+            for (const val of Object.values(section)) {
+                if (!val || typeof val !== 'object') continue;
+                consumeArray(val.keys);
+                consumeArray(val.clearkeys);
+                consumeKeyMap(val.kid_index, pushEntry);
             }
         }
 
+        // 4. Fallback terakhir bila JSON langsung berupa map kid -> key
         if (out.length === 0) {
-            for (const [kId, kVal] of Object.entries(rawJson)) {
-                if (METADATA_KEYS.has(String(kId).toLowerCase())) continue;
-                if (typeof kVal === 'string') {
-                    pushEntry(kId, kVal);
-                }
-            }
+            consumeKeyMap(rawJson, pushEntry);
         }
     }
 
