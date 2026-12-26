@@ -16,9 +16,12 @@ const FIXED_TOKEN = process.env.FIXED_TOKEN || 'b8e7277e57d09b21cc66ab3e2977';
 const USER_AGENT = process.env.USER_AGENT || 'Mozilla/5.0 (Windows NT 10.0; Win64; x64) AppleWebKit/537.36 (KHTML, like Gecko) Chrome/126.0.0.0 Safari/537.36';
 const UPSTREAM_TIMEOUT_MS = Number(process.env.UPSTREAM_TIMEOUT_MS || 12000);
 
-// Konfigurasi Rakuten Channel Proxy
+// Konfigurasi Rakuten Channel Proxy & Catchup
 const RAKUTEN_REFERER = 'https://channel.rakuten.co.jp/';
 const EZDRM_PROXY_PREFIX = process.env.EZDRM_PROXY_PREFIX || 'https://widevine-dash.ezdrm.com/proxy?pX=97B7F0&token=';
+const RAKUTEN_PROGRAMS_API = 'https://backendapi.channel.rakuten.co.jp/platform/content/programs';
+const RAKUTEN_VOD_DETAIL_API = 'https://backendapi.channel.rakuten.co.jp/platform/content/vod';
+const RAKUTEN_VOD_CACHE_TTL_MS = Number(process.env.RAKUTEN_VOD_CACHE_TTL_MS || 10 * 60 * 1000);
 
 // Konfigurasi Abema Replay & ClearKey Proxy
 const ABEMA_SCHEDULE_URL = process.env.ABEMA_SCHEDULE_URL || 'https://raw.githubusercontent.com/herycp/epg-Abema/refs/heads/main/dist/epg/catchup_slots.json';
@@ -74,6 +77,7 @@ const abemaCache = {
 
 const abemaJwkInflight = new Map();
 const abemaLicenseCache = new BoundedMap(MAX_LICENSE_CACHE);
+const rakutenVodCache = new BoundedMap(1000);
 
 app.use(cors());
 app.options('*', cors());
@@ -114,20 +118,37 @@ function isValidHttpUrl(rawUrl) {
     }
 }
 
-function parseStartUtc(raw) {
+function parseUtcInputToSec(raw) {
     if (raw === undefined || raw === null) return NaN;
-    const s = String(raw).trim();
+    let s = String(raw).trim();
     if (!s || s.includes('{') || s.includes('}')) return NaN;
+
+    // 1. Unix epoch (detik atau milidetik)
     if (/^\d+$/.test(s)) {
         const n = Number(s);
         return n > 1e12 ? Math.floor(n / 1000) : n;
     }
+
+    // 2. Format compact IPTV: YYYYMMDDTHHMMSSZ atau YYYYMMDDTHHMMSS
+    const compact = s.match(/^(\d{4})(\d{2})(\d{2})T(\d{2})(\d{2})(\d{2})(Z)?$/i);
+    if (compact) {
+        const [, Y, M, D, h, m, sec] = compact;
+        s = `${Y}-${M}-${D}T${h}:${m}:${sec}Z`;
+    } else if (/^\d{4}-\d{2}-\d{2}T\d{2}:\d{2}:\d{2}(\.\d+)?$/.test(s)) {
+        // Jika ISO tanpa offset/Z, anggap UTC
+        s = `${s}Z`;
+    }
+
     const ms = Date.parse(s);
     return Number.isNaN(ms) ? NaN : Math.floor(ms / 1000);
 }
 
+function parseStartUtc(raw) {
+    return parseUtcInputToSec(raw);
+}
+
 function resolveStartWithFallback(rawStart, allowLiveFallback = true) {
-    const parsed = parseStartUtc(rawStart);
+    const parsed = parseUtcInputToSec(rawStart);
     if (!Number.isNaN(parsed) && parsed > 0) {
         return { startSec: parsed, fallbackUsed: false };
     }
@@ -135,6 +156,124 @@ function resolveStartWithFallback(rawStart, allowLiveFallback = true) {
         return { startSec: Math.floor(Date.now() / 1000), fallbackUsed: true };
     }
     return { startSec: NaN, fallbackUsed: false };
+}
+
+function formatRakutenDateJst(unixSec) {
+    const jstMs = (unixSec + 9 * 3600) * 1000;
+    return new Date(jstMs).toISOString().slice(0, 10);
+}
+
+function extractRakutenVodUrl(item) {
+    if (!item || typeof item !== 'object') return '';
+    for (const key of ['vodUrl', 'manifestUrl', 'streamUrl', 'hlsUrl', 'playUrl', 'url']) {
+        const val = typeof item[key] === 'string' ? item[key].trim() : '';
+        if (isValidHttpUrl(val)) return val;
+    }
+    return '';
+}
+
+async function fetchRakutenPrograms(channelId, dateStr) {
+    const url = `${RAKUTEN_PROGRAMS_API}?platform=WEB&date=${encodeURIComponent(dateStr)}&channelId=${encodeURIComponent(channelId)}`;
+    const res = await fetchWithTimeout(url, {
+        headers: {
+            'User-Agent': USER_AGENT,
+            'Referer': RAKUTEN_REFERER,
+            'Origin': 'https://channel.rakuten.co.jp',
+            'Accept': 'application/json, text/plain, */*',
+        },
+    });
+    if (!res.ok) {
+        throw new Error(`Gagal ambil jadwal Rakuten (HTTP ${res.status})`);
+    }
+    const json = await res.json();
+    const list = Array.isArray(json?.data) ? json.data : [];
+    const ch = list.find(item => String(item?.id) === String(channelId)) || list[0];
+    return Array.isArray(ch?.programs) ? ch.programs : [];
+}
+
+function matchRakutenProgramByTime(programs, targetSec) {
+    if (!Array.isArray(programs) || programs.length === 0) return null;
+
+    for (const prog of programs) {
+        const startSec = parseUtcInputToSec(prog?.start);
+        const endSec = parseUtcInputToSec(prog?.end);
+        if (!Number.isNaN(startSec) && !Number.isNaN(endSec) && targetSec >= startSec && targetSec < endSec) {
+            return { program: prog, matchType: 'strict_range' };
+        }
+    }
+
+    let best = null;
+    let bestDiff = Infinity;
+    for (const prog of programs) {
+        const startSec = parseUtcInputToSec(prog?.start);
+        if (Number.isNaN(startSec)) continue;
+        const diff = Math.abs(startSec - targetSec);
+        if (diff < bestDiff) {
+            bestDiff = diff;
+            best = prog;
+        }
+    }
+    if (best && bestDiff <= 300) {
+        return { program: best, matchType: 'nearest_start' };
+    }
+    return null;
+}
+
+async function resolveRakutenVodFromEpisodeId(episodeId, channelId = '') {
+    const targetId = String(episodeId || '').trim();
+    if (!targetId) return null;
+
+    const now = Date.now();
+    const cached = rakutenVodCache.get(targetId);
+    if (cached && (now - cached.ts) < RAKUTEN_VOD_CACHE_TTL_MS) {
+        return cached.data;
+    }
+
+    const url = `${RAKUTEN_VOD_DETAIL_API}/${encodeURIComponent(targetId)}?platform=WEB`;
+    const res = await fetchWithTimeout(url, {
+        headers: {
+            'User-Agent': USER_AGENT,
+            'Referer': RAKUTEN_REFERER,
+            'Origin': 'https://channel.rakuten.co.jp',
+            'Accept': 'application/json, text/plain, */*',
+        },
+    });
+    if (!res.ok) {
+        throw new Error(`Gagal ambil VOD Rakuten episodeId=${targetId} (HTTP ${res.status})`);
+    }
+
+    const payload = await res.json();
+    const data = payload?.data;
+    const container = (data && typeof data === 'object' && !Array.isArray(data)) ? data : {};
+
+    let selected = null;
+    if (Array.isArray(container.vods) && container.vods.length > 0) {
+        selected = container.vods.find(item =>
+            item && (String(item.episodeId ?? '') === targetId || String(item.id ?? '') === targetId)
+        ) || container.vods[0];
+    } else if (Array.isArray(data) && data.length > 0) {
+        selected = data[0];
+    } else if (extractRakutenVodUrl(container)) {
+        selected = container;
+    }
+
+    const vodUrl = extractRakutenVodUrl(selected) || extractRakutenVodUrl(container);
+    if (!vodUrl) return null;
+
+    const drm = {
+        ...(container.drm && typeof container.drm === 'object' ? container.drm : {}),
+        ...(selected?.drm && typeof selected.drm === 'object' ? selected.drm : {}),
+    };
+
+    const result = {
+        episodeId: targetId,
+        channelId: String(selected?.channelId ?? channelId ?? ''),
+        vodUrl,
+        widevineToken: String(drm.widevineToken || '').trim(),
+    };
+
+    rakutenVodCache.set(targetId, { ts: now, data: result });
+    return result;
 }
 
 function toStrictB64Url16(val) {
@@ -213,15 +352,11 @@ function normalizeChannelJsonToJwk(rawJson) {
     }
 
     if (rawJson && typeof rawJson === 'object') {
-        // 1. Paling lengkap: kid_index (slot + program + live)
         consumeKeyMap(rawJson.kid_index, pushEntry);
-
-        // 2. Koleksi array jika ada
         consumeArray(rawJson.keys);
         consumeArray(rawJson.clearkeys);
         consumeArray(rawJson.entries);
 
-        // 3. Bagian terstruktur (slots / programs / live) bila ada
         for (const sectionKey of ['slots', 'programs', 'live']) {
             const section = rawJson[sectionKey];
             if (!section || typeof section !== 'object') continue;
@@ -237,7 +372,6 @@ function normalizeChannelJsonToJwk(rawJson) {
             }
         }
 
-        // 4. Fallback terakhir bila JSON langsung berupa map kid -> key
         if (out.length === 0) {
             consumeKeyMap(rawJson, pushEntry);
         }
@@ -840,6 +974,76 @@ app.get('/api/abema/meta', async (req, res) => {
         });
     } catch (err) {
         return res.status(502).json({ status: false, message: err.message });
+    }
+});
+
+app.all('/api/rakuten/catchup', async (req, res) => {
+    if (req.method !== 'GET' && req.method !== 'HEAD') {
+        return res.status(405).json({ status: false, message: 'Method not allowed' });
+    }
+
+    const channelId = typeof req.query.channelId === 'string'
+        ? req.query.channelId.trim()
+        : (typeof req.query.channel === 'string' ? req.query.channel.trim() : '');
+    const rawStart = req.query.utc ?? req.query.start ?? req.query.time;
+    const startSec = parseUtcInputToSec(rawStart);
+
+    if (!channelId || !/^\d+$/.test(channelId)) {
+        return res.status(400).json({ status: false, message: 'Parameter ?channelId= wajib valid' });
+    }
+    if (Number.isNaN(startSec) || startSec <= 0) {
+        return res.status(400).json({ status: false, message: 'Parameter ?utc= wajib valid' });
+    }
+
+    try {
+        const dateJst = formatRakutenDateJst(startSec);
+        let programs = await fetchRakutenPrograms(channelId, dateJst);
+        let matched = matchRakutenProgramByTime(programs, startSec);
+
+        if (!matched) {
+            const prevDateJst = formatRakutenDateJst(startSec - 86400);
+            programs = await fetchRakutenPrograms(channelId, prevDateJst);
+            matched = matchRakutenProgramByTime(programs, startSec);
+        }
+
+        const episodeId = String(matched?.program?.episodeId || '').trim();
+        if (!matched || !episodeId) {
+            return res.status(404).json({
+                status: false,
+                message: `Episode tidak ditemukan untuk channelId=${channelId} utc=${startSec}`,
+            });
+        }
+
+        const vodInfo = await resolveRakutenVodFromEpisodeId(episodeId, channelId);
+        if (!vodInfo?.vodUrl) {
+            return res.status(404).json({
+                status: false,
+                message: `URL VOD tidak ditemukan untuk episodeId=${episodeId}`,
+            });
+        }
+
+        const baseUrl = `${req.protocol}://${req.get('host')}`;
+        const redirectTarget = vodInfo.widevineToken
+            ? `${baseUrl}/api/rakuten/playlist.m3u?stream=${encodeURIComponent(vodInfo.vodUrl)}&token=${encodeURIComponent(vodInfo.widevineToken)}`
+            : vodInfo.vodUrl;
+
+        res.setHeader('Access-Control-Allow-Origin', '*');
+        res.setHeader('Cache-Control', 'no-cache, no-store, must-revalidate');
+        res.setHeader('X-Rakuten-Channel-Id', channelId);
+        res.setHeader('X-Rakuten-Episode-Id', episodeId);
+        res.setHeader('X-Rakuten-Match-Type', matched.matchType);
+
+        if (req.method === 'HEAD') {
+            return res.status(302).setHeader('Location', redirectTarget).end();
+        }
+        return res.redirect(302, redirectTarget);
+    } catch (err) {
+        console.error('[RAKUTEN-CATCHUP] Error:', err.message);
+        return res.status(502).json({
+            status: false,
+            message: 'Gagal memproses catch-up Rakuten',
+            error: err.message,
+        });
     }
 });
 
